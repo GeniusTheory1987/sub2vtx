@@ -40,19 +40,22 @@ func (s *GatewayService) ResolveUserGroupRateMultiplier(ctx context.Context, use
 // RecordUsageInput 记录使用量的输入参数。
 // 异步 worker 只接收计费所需快照，不能持有 ParsedRequest/RequestBodyRef 这类大请求体引用。
 type RecordUsageInput struct {
-	Result             *ForwardResult
-	APIKey             *APIKey
-	User               *User
-	Account            *Account
-	Subscription       *UserSubscription  // 可选：订阅信息
-	PricingAt          time.Time          // token 售价固定时刻；零值保持既有的记录时刻语义
-	InboundEndpoint    string             // 入站端点（客户端请求路径）
-	UpstreamEndpoint   string             // 上游端点（标准化后的上游路径）
-	UserAgent          string             // 请求的 User-Agent
-	IPAddress          string             // 请求的客户端 IP 地址
-	SessionID          string             // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
-	MRRequestID        string             // 阿里侧回流请求标识（X-Request-ID / X-Client-Request-Id）
-	MRSessionID        string             // 阿里侧回流会话标识（x-conversation-id / X-Session-Id）
+	Result           *ForwardResult
+	APIKey           *APIKey
+	User             *User
+	Account          *Account
+	Subscription     *UserSubscription // 可选：订阅信息
+	PricingAt        time.Time         // token 售价固定时刻；零值保持既有的记录时刻语义
+	InboundEndpoint  string            // 入站端点（客户端请求路径）
+	UpstreamEndpoint string            // 上游端点（标准化后的上游路径）
+	UserAgent        string            // 请求的 User-Agent
+	IPAddress        string            // 请求的客户端 IP 地址
+	SessionID        string            // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
+	MRRequestID      string            // 阿里侧回流请求标识（X-Request-ID / X-Client-Request-Id）
+	MRSessionID      string            // 阿里侧回流会话标识（x-conversation-id / X-Session-Id）
+	// OnUsageLog receives the finalized usage log (with cost) before it is
+	// persisted, letting the caller mirror the call into reporting.
+	OnUsageLog         func(*UsageLog)
 	RequestPayloadHash string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
 	ForceCacheBilling  bool               // OAuth / Setup Token 粘性切换补偿；按量上游保留真实用量分类
 	APIKeyService      APIKeyQuotaUpdater // 可选：用于更新API Key配额
@@ -737,6 +740,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		SessionID:          input.SessionID,
 		MRRequestID:        input.MRRequestID,
 		MRSessionID:        input.MRSessionID,
+		OnUsageLog:         input.OnUsageLog,
 		RequestPayloadHash: input.RequestPayloadHash,
 		ForceCacheBilling:  input.ForceCacheBilling,
 		APIKeyService:      input.APIKeyService,
@@ -751,15 +755,16 @@ type RecordUsageLongContextInput struct {
 	APIKey                *APIKey
 	User                  *User
 	Account               *Account
-	Subscription          *UserSubscription  // 可选：订阅信息
-	PricingAt             time.Time          // token 售价固定时刻；零值保持既有的记录时刻语义
-	InboundEndpoint       string             // 入站端点（客户端请求路径）
-	UpstreamEndpoint      string             // 上游端点（标准化后的上游路径）
-	UserAgent             string             // 请求的 User-Agent
-	IPAddress             string             // 请求的客户端 IP 地址
-	SessionID             string             // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
-	MRRequestID           string             // 阿里侧回流请求标识（X-Request-ID / X-Client-Request-Id）
-	MRSessionID           string             // 阿里侧回流会话标识（x-conversation-id / X-Session-Id）
+	Subscription          *UserSubscription // 可选：订阅信息
+	PricingAt             time.Time         // token 售价固定时刻；零值保持既有的记录时刻语义
+	InboundEndpoint       string            // 入站端点（客户端请求路径）
+	UpstreamEndpoint      string            // 上游端点（标准化后的上游路径）
+	UserAgent             string            // 请求的 User-Agent
+	IPAddress             string            // 请求的客户端 IP 地址
+	SessionID             string            // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
+	MRRequestID           string            // 阿里侧回流请求标识（X-Request-ID / X-Client-Request-Id）
+	MRSessionID           string            // 阿里侧回流会话标识（x-conversation-id / X-Session-Id）
+	OnUsageLog            func(*UsageLog)
 	RequestPayloadHash    string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
 	LongContextThreshold  int                // 长上下文阈值（如 200000）
 	LongContextMultiplier float64            // 超出阈值部分的倍率（如 2.0）
@@ -797,6 +802,7 @@ func (s *GatewayService) RecordUsageWithLongContext(ctx context.Context, input *
 		SessionID:          input.SessionID,
 		MRRequestID:        input.MRRequestID,
 		MRSessionID:        input.MRSessionID,
+		OnUsageLog:         input.OnUsageLog,
 		RequestPayloadHash: input.RequestPayloadHash,
 		ForceCacheBilling:  input.ForceCacheBilling,
 		APIKeyService:      input.APIKeyService,
@@ -820,6 +826,7 @@ type recordUsageCoreInput struct {
 	SessionID          string
 	MRRequestID        string
 	MRSessionID        string
+	OnUsageLog         func(*UsageLog)
 	RequestPayloadHash string
 	ForceCacheBilling  bool
 	APIKeyService      APIKeyQuotaUpdater
@@ -1017,6 +1024,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			cost.TotalCost-cacheStorageCost, pricingAt,
 			accountStatsLongContextPricingEnabled(nil), result.upstreamPriceFactor(),
 		)
+		if input.OnUsageLog != nil {
+			defer input.OnUsageLog(usageLog)
+		}
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
 	}
 

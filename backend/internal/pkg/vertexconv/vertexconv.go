@@ -777,6 +777,10 @@ func candidateFinal(index int, st *candidateState) map[string]any {
 	}
 }
 
+// ResponseID returns the upstream response id captured from the stream (may
+// be empty when the upstream omitted it).
+func (s *StreamConverter) ResponseID() string { return s.responseID }
+
 // SetUsage overrides the client-facing usage, used when several fan-out
 // streams are merged into one response.
 func (s *StreamConverter) SetUsage(u map[string]any) { s.usage = u }

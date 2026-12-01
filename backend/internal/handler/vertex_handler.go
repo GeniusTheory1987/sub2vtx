@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -188,6 +192,9 @@ func (h *GatewayHandler) VertexGenerate(c *gin.Context) {
 		return
 	}
 
+	call := newVertexCall(apiKey, account, model, upstreamModel, action, service.ExtractMRRequestID(c), service.ExtractMRSessionID(c))
+	defer func() { call.finish(c.Request.Context().Err() != nil) }()
+
 	stream := action == vertexconv.ActionStream || c.Query("alt") == "sse"
 	result, err := h.forwardVertexRequest(c.Request.Context(), c, account, chatBody, model, upstreamModel, stream, candidateCount)
 	if err != nil {
@@ -200,6 +207,9 @@ func (h *GatewayHandler) VertexGenerate(c *gin.Context) {
 		return
 	}
 
+	if result != nil {
+		call.succeed(result)
+	}
 	if h.gatewayService != nil && result != nil && apiKey.User != nil {
 		if recErr := h.gatewayService.RecordUsage(c.Request.Context(), &service.RecordUsageInput{
 			Result:           result,
@@ -213,6 +223,7 @@ func (h *GatewayHandler) VertexGenerate(c *gin.Context) {
 			IPAddress:        c.ClientIP(),
 			MRRequestID:      service.ExtractMRRequestID(c),
 			MRSessionID:      service.ExtractMRSessionID(c),
+			OnUsageLog:       call.onUsageLog,
 		}); recErr != nil {
 			// 计费记录失败不影响已完成的响应；保留日志便于对账。
 			c.Error(recErr) //nolint:errcheck // gin 收集错误供访问日志输出
@@ -707,6 +718,131 @@ func mergeVertexProviderUsage(metas []map[string]any) map[string]any {
 		usage["thoughtsTokenCount"] = thoughts
 	}
 	return map[string]any{"vertex": map[string]any{"usageMetadata": usage}}
+}
+
+// vertexCall mirrors one proxied request into vertex_reporting.calls for the
+// vendor's usage reconciliation.
+type vertexCall struct {
+	id          string
+	started     time.Time
+	keyID       string
+	groupID     string
+	alias       string
+	model       string
+	operation   string
+	mrRequestID string
+	mrSessionID string
+
+	mu           sync.Mutex
+	generationID string
+	status       string
+	cost         int64
+	inputTokens  int64
+	outputTokens int64
+	written      bool
+}
+
+func newVertexCall(apiKey *service.APIKey, account *service.Account, alias, upstreamModel, operation, mrRequestID, mrSessionID string) *vertexCall {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		copy(b[:], []byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+	}
+	keyMaterial := ""
+	if apiKey != nil {
+		keyMaterial = fmt.Sprintf("%d:%s", apiKey.ID, apiKey.Key)
+	}
+	groupID := ""
+	if apiKey != nil {
+		groupID = fmt.Sprint(apiKey.GroupID)
+	}
+	return &vertexCall{
+		id:          hex.EncodeToString(b[:]),
+		started:     time.Now(),
+		keyID:       md5hex("key:" + keyMaterial),
+		groupID:     md5hex("group:" + groupID),
+		alias:       alias,
+		model:       upstreamModel,
+		operation:   operation,
+		mrRequestID: mrRequestID,
+		mrSessionID: mrSessionID,
+	}
+}
+
+func md5hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func (vc *vertexCall) succeed(result *service.ForwardResult) {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	vc.status = "success"
+	if result != nil {
+		vc.generationID = result.ResponseID
+	}
+}
+
+func (vc *vertexCall) onUsageLog(log *service.UsageLog) {
+	if log == nil {
+		vc.finish(false)
+		return
+	}
+	vc.mu.Lock()
+	vc.inputTokens = int64(log.InputTokens)
+	vc.outputTokens = int64(log.OutputTokens)
+	vc.cost = int64(math.Round(log.TotalCost * 1e9))
+	if vc.status == "" {
+		vc.status = "success"
+	}
+	vc.mu.Unlock()
+	vc.finish(false)
+}
+
+func (vc *vertexCall) finish(interrupted bool) {
+	vc.mu.Lock()
+	if vc.written {
+		vc.mu.Unlock()
+		return
+	}
+	vc.written = true
+	status := vc.status
+	if status == "" {
+		status = "failed"
+	}
+	if interrupted && status != "success" {
+		status = "interrupted"
+	}
+	billing := "verified"
+	if status != "success" {
+		billing = "review"
+	}
+	generationID := vc.generationID
+	supplierSeed := generationID
+	if supplierSeed == "" {
+		supplierSeed = vc.id
+	}
+	report := &service.CallReport{
+		ID:           vc.id,
+		StartedAt:    vc.started.UnixMilli(),
+		FinishedAt:   time.Now().UnixMilli(),
+		KeyID:        vc.keyID,
+		VersionID:    md5hex("model:" + vc.model),
+		SupplierID:   md5hex("supplier:" + supplierSeed),
+		GroupID:      vc.groupID,
+		Alias:        vc.alias,
+		Model:        vc.model,
+		Operation:    vc.operation,
+		Status:       status,
+		GenerationID: generationID,
+		Billing:      billing,
+		Cost:         vc.cost,
+		InputTokens:  vc.inputTokens,
+		OutputTokens: vc.outputTokens,
+		MRRequestID:  vc.mrRequestID,
+		MRSessionID:  vc.mrSessionID,
+	}
+	vc.mu.Unlock()
+	service.ReportCall(report)
 }
 
 func writeVertexSSE(c *gin.Context, payload map[string]any) {

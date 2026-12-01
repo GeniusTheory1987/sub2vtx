@@ -22,7 +22,10 @@ token = json.loads(raw)["data"]["access_token"]
 st, raw = call("POST", "/api/v1/keys/1/regenerate", token=token)
 print("regen", st, raw[:200])
 key = json.loads(raw)["data"]["key"]
-print("NEWKEY", key)
+with open("/opt/sub2vtx/vendor.key", "w", encoding="utf-8") as fh:
+    fh.write(key)
+os.chmod("/opt/sub2vtx/vendor.key", 0o600)
+print("KEY_SAVED len", len(key))
 
 body = {"contents": [{"parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 32}}
 st, raw = call("POST", "/v1beta1/publishers/google/models/gemini-4-argon:generateContent", body,

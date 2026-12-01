@@ -368,6 +368,25 @@ func RegisterGatewayRoutes(
 		gemini.DELETE("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsDelete)
 	}
 
+	// Vertex AI 原生协议门面：上游为 OpenAI 兼容账号（例如 Vercel AI Gateway）。
+	vertex := r.Group("")
+	vertex.Use(bodyLimit)
+	vertex.Use(clientRequestID)
+	vertex.Use(upstreamErrorMessage, opsErrorLogger)
+	vertex.Use(endpointNorm, upstreamErrorRetry)
+	vertex.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
+	vertex.Use(requestModelFields)
+	vertex.Use(groupModelAllowlist)
+	vertex.Use(requireGroupGoogle)
+	{
+		for _, prefix := range []string{"/v1", "/v1beta1"} {
+			vertex.POST(prefix+"/projects/:project/locations/:location/publishers/:publisher/models/*modelAction", h.Gateway.VertexGenerate)
+			vertex.POST(prefix+"/publishers/:publisher/models/*modelAction", h.Gateway.VertexGenerate)
+			vertex.GET(prefix+"/projects/:project/locations/:location/publishers/:publisher/models", h.Gateway.VertexListModels)
+			vertex.GET(prefix+"/publishers/:publisher/models", h.Gateway.VertexListModels)
+		}
+	}
+
 	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform
 	responsesHandler := func(c *gin.Context) {
 		if isOpenAIResponsesCompatibleGatewayPlatform(c) {

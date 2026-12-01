@@ -835,6 +835,18 @@ func TestEmbeddedFrontendBypassesBareAPIAliases(t *testing.T) {
 	}
 }
 
+func TestEmbeddedFrontendBypassesVertexAPIRoutes(t *testing.T) {
+	for _, path := range []string{
+		"/v1beta1/publishers/google/models/gemini-4-argon:generateContent",
+		"/v1beta1/publishers/google/models/gemini-4-argon:streamGenerateContent",
+		"/v1beta1/projects/p/locations/global/publishers/google/models/gemini-4-argon:generateContent",
+		"/v1/projects/p/locations/global/publishers/google/models/gemini-4-argon:generateContent",
+		"/v1/publishers/google/models/gemini-4-argon:generateContent",
+	} {
+		require.True(t, shouldBypassEmbeddedFrontend(path), "path=%s", path)
+	}
+}
+
 func TestNewFrontendServer(t *testing.T) {
 	t.Run("creates_server_successfully", func(t *testing.T) {
 		provider := &mockSettingsProvider{

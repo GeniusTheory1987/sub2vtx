@@ -56,7 +56,7 @@ chmod 600 "$ENVDIR/app.env"
 printf '%s\n' "$ADMIN_PASS" > "$ENVDIR/admin.password"
 chmod 600 "$ENVDIR/admin.password"
 
-docker build -t sub2vtx:latest "$SRC"
+DOCKER_BUILDKIT=1 docker build -t sub2vtx:latest "$SRC"
 docker rm -f sub2vtx >/dev/null 2>&1 || true
 docker run -d --name sub2vtx --network host --restart unless-stopped \
   --env-file "$ENVDIR/app.env" -v sub2vtx-data:/app/data sub2vtx:latest >/dev/null

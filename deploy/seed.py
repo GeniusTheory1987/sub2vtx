@@ -53,7 +53,7 @@ if account is None:
         "priority": 1,
     }, token=token)["data"]
 
-key = call("POST", "/api/v1/api-keys", {"name": "duckburg-vendor", "group_id": gid}, token=token)["data"]
+key = call("POST", "/api/v1/keys", {"name": "duckburg-vendor", "group_id": gid}, token=token)["data"]
 print("GROUP_ID", gid)
 print("ACCOUNT_ID", account["id"])
 print("API_KEY", key.get("key") or key.get("plain_key") or key.get("raw_key") or json.dumps(key))

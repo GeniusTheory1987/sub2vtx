@@ -85,3 +85,33 @@ func sanitizeSessionID(raw string) string {
 	}
 	return trimmed
 }
+
+// mrRequestIDHeaders are the Alibaba-side request correlation headers, in
+// COALESCE order. X-Request-ID and X-Request-Id canonicalize to the same Go
+// header name; keeping both documents the accepted spellings.
+var mrRequestIDHeaders = []string{"X-Request-ID", "X-Client-Request-Id", "X-Request-Id"}
+
+// mrSessionIDHeaders are the Alibaba-side session correlation headers.
+var mrSessionIDHeaders = []string{"x-conversation-id", "X-Session-Id"}
+
+// ExtractMRRequestID resolves the first non-empty MR request id header.
+func ExtractMRRequestID(c *gin.Context) string {
+	return firstSanitizedClientHeader(c, mrRequestIDHeaders)
+}
+
+// ExtractMRSessionID resolves the first non-empty MR session id header.
+func ExtractMRSessionID(c *gin.Context) string {
+	return firstSanitizedClientHeader(c, mrSessionIDHeaders)
+}
+
+func firstSanitizedClientHeader(c *gin.Context, headers []string) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	for _, header := range headers {
+		if value := sanitizeSessionID(c.GetHeader(header)); value != "" {
+			return value
+		}
+	}
+	return ""
+}

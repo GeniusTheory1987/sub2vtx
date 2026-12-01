@@ -51,6 +51,8 @@ type RecordUsageInput struct {
 	UserAgent          string             // 请求的 User-Agent
 	IPAddress          string             // 请求的客户端 IP 地址
 	SessionID          string             // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
+	MRRequestID        string             // 阿里侧回流请求标识（X-Request-ID / X-Client-Request-Id）
+	MRSessionID        string             // 阿里侧回流会话标识（x-conversation-id / X-Session-Id）
 	RequestPayloadHash string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
 	ForceCacheBilling  bool               // OAuth / Setup Token 粘性切换补偿；按量上游保留真实用量分类
 	APIKeyService      APIKeyQuotaUpdater // 可选：用于更新API Key配额
@@ -733,6 +735,8 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		UserAgent:          input.UserAgent,
 		IPAddress:          input.IPAddress,
 		SessionID:          input.SessionID,
+		MRRequestID:        input.MRRequestID,
+		MRSessionID:        input.MRSessionID,
 		RequestPayloadHash: input.RequestPayloadHash,
 		ForceCacheBilling:  input.ForceCacheBilling,
 		APIKeyService:      input.APIKeyService,
@@ -754,6 +758,8 @@ type RecordUsageLongContextInput struct {
 	UserAgent             string             // 请求的 User-Agent
 	IPAddress             string             // 请求的客户端 IP 地址
 	SessionID             string             // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
+	MRRequestID           string             // 阿里侧回流请求标识（X-Request-ID / X-Client-Request-Id）
+	MRSessionID           string             // 阿里侧回流会话标识（x-conversation-id / X-Session-Id）
 	RequestPayloadHash    string             // 请求体语义哈希，用于降低 request_id 误复用时的静默误去重风险
 	LongContextThreshold  int                // 长上下文阈值（如 200000）
 	LongContextMultiplier float64            // 超出阈值部分的倍率（如 2.0）
@@ -789,6 +795,8 @@ func (s *GatewayService) RecordUsageWithLongContext(ctx context.Context, input *
 		UserAgent:          input.UserAgent,
 		IPAddress:          input.IPAddress,
 		SessionID:          input.SessionID,
+		MRRequestID:        input.MRRequestID,
+		MRSessionID:        input.MRSessionID,
 		RequestPayloadHash: input.RequestPayloadHash,
 		ForceCacheBilling:  input.ForceCacheBilling,
 		APIKeyService:      input.APIKeyService,
@@ -810,6 +818,8 @@ type recordUsageCoreInput struct {
 	UserAgent          string
 	IPAddress          string
 	SessionID          string
+	MRRequestID        string
+	MRSessionID        string
 	RequestPayloadHash string
 	ForceCacheBilling  bool
 	APIKeyService      APIKeyQuotaUpdater
@@ -1535,6 +1545,8 @@ func (s *GatewayService) buildRecordUsageLog(
 		UserAgent:                optionalTrimmedStringPtr(input.UserAgent),
 		IPAddress:                optionalTrimmedStringPtr(input.IPAddress),
 		SessionID:                optionalTrimmedStringPtr(input.SessionID),
+		MRRequestID:              optionalTrimmedStringPtr(input.MRRequestID),
+		MRSessionID:              optionalTrimmedStringPtr(input.MRSessionID),
 		GroupID:                  apiKey.GroupID,
 		SubscriptionID:           optionalSubscriptionID(subscription),
 		CreatedAt:                time.Now(),

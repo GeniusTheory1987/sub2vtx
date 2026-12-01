@@ -211,6 +211,8 @@ func (h *GatewayHandler) VertexGenerate(c *gin.Context) {
 			UpstreamEndpoint: "/v1/chat/completions",
 			UserAgent:        c.Request.UserAgent(),
 			IPAddress:        c.ClientIP(),
+			MRRequestID:      service.ExtractMRRequestID(c),
+			MRSessionID:      service.ExtractMRSessionID(c),
 		}); recErr != nil {
 			// 计费记录失败不影响已完成的响应；保留日志便于对账。
 			c.Error(recErr) //nolint:errcheck // gin 收集错误供访问日志输出

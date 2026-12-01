@@ -1,0 +1,2827 @@
+diff --git a/backend/internal/handler/vertex_fanout_test.go b/backend/internal/handler/vertex_fanout_test.go
+new file mode 100644
+index 000000000..4cc8161d3
+--- /dev/null
++++ b/backend/internal/handler/vertex_fanout_test.go
+@@ -0,0 +1,99 @@
++package handler
++
++import (
++	"encoding/json"
++	"testing"
++)
++
++func TestVertexCandidateCount(t *testing.T) {
++	for _, tc := range []struct {
++		body string
++		want int
++		ok   bool
++	}{
++		{`{}`, 1, true},
++		{`{"generationConfig":{"candidateCount":2}}`, 2, true},
++		{`{"generationConfig":{"candidateCount":8}}`, 8, true},
++		{`{"generationConfig":{"candidateCount":9}}`, 0, false},
++		{`{"generationConfig":{"candidateCount":0}}`, 0, false},
++	} {
++		got, err := vertexCandidateCount([]byte(tc.body))
++		if tc.ok && (err != nil || got != tc.want) {
++			t.Fatalf("%s -> %d, %v; want %d", tc.body, got, err, tc.want)
++		}
++		if !tc.ok && err == nil {
++			t.Fatalf("%s -> no error", tc.body)
++		}
++	}
++}
++
++func TestStripCandidateCount(t *testing.T) {
++	out := stripCandidateCount([]byte(`{"model":"m","n":3,"messages":[]}`))
++	var body map[string]any
++	if err := json.Unmarshal(out, &body); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := body["n"]; ok {
++		t.Fatalf("n not stripped: %s", out)
++	}
++	if body["model"] != "m" {
++		t.Fatalf("other fields lost: %s", out)
++	}
++}
++
++func TestMergeFanoutClientUsage(t *testing.T) {
++	usages := []map[string]any{
++		{"prompt_tokens": float64(32), "completion_tokens": float64(14), "total_tokens": float64(46),
++			"completion_tokens_details": map[string]any{"reasoning_tokens": float64(5)}},
++		{"prompt_tokens": float64(32), "completion_tokens": float64(20), "total_tokens": float64(52)},
++	}
++	got := mergeFanoutClientUsage(usages)
++	if got["prompt_tokens"] != 32 {
++		t.Fatalf("prompt=%v want 32 (counted once)", got["prompt_tokens"])
++	}
++	if got["completion_tokens"] != 34 {
++		t.Fatalf("completion=%v want 34", got["completion_tokens"])
++	}
++	if got["total_tokens"] != 66 {
++		t.Fatalf("total=%v want 66", got["total_tokens"])
++	}
++	details := got["completion_tokens_details"].(map[string]any)
++	if details["reasoning_tokens"] != 5 {
++		t.Fatalf("reasoning=%v want 5", details["reasoning_tokens"])
++	}
++}
++
++func TestSumOpenAIUsageBillsAllCalls(t *testing.T) {
++	usages := []map[string]any{
++		{"prompt_tokens": float64(32), "completion_tokens": float64(14), "total_tokens": float64(46)},
++		{"prompt_tokens": float64(32), "completion_tokens": float64(20), "total_tokens": float64(52)},
++	}
++	got := sumOpenAIUsage(usages)
++	if got["prompt_tokens"] != 64 || got["completion_tokens"] != 34 || got["total_tokens"] != 98 {
++		t.Fatalf("summed usage wrong: %v", got)
++	}
++}
++
++func TestMergeVertexProviderUsageSumsCandidates(t *testing.T) {
++	metas := []map[string]any{
++		{
++			"promptTokenCount": 32, "candidatesTokenCount": 14, "totalTokenCount": 46,
++			"promptTokensDetails":     []any{map[string]any{"modality": "TEXT", "tokenCount": 32}},
++			"candidatesTokensDetails": []any{map[string]any{"modality": "TEXT", "tokenCount": 14}},
++		},
++		{
++			"promptTokenCount": 32, "candidatesTokenCount": 20, "totalTokenCount": 52,
++			"promptTokensDetails":     []any{map[string]any{"modality": "TEXT", "tokenCount": 32}},
++			"candidatesTokensDetails": []any{map[string]any{"modality": "TEXT", "tokenCount": 20}},
++		},
++	}
++	pm := mergeVertexProviderUsage(metas)
++	um := vertexMap(vertexMap(pm["vertex"])["usageMetadata"])
++	if um["promptTokenCount"] != 32 || um["candidatesTokenCount"] != 34 || um["totalTokenCount"] != 66 {
++		t.Fatalf("merged provider usage wrong: %v", um)
++	}
++	details := um["candidatesTokensDetails"].([]any)
++	if len(details) != 1 || vertexMap(details[0])["tokenCount"] != 34 {
++		t.Fatalf("candidate details not summed: %v", details)
++	}
++}
+diff --git a/backend/internal/handler/vertex_handler.go b/backend/internal/handler/vertex_handler.go
+new file mode 100644
+index 000000000..b461ed823
+--- /dev/null
++++ b/backend/internal/handler/vertex_handler.go
+@@ -0,0 +1,811 @@
++package handler
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/pkg/vertexconv"
++	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++
++	"github.com/gin-gonic/gin"
++)
++
++// Vertex AI protocol facade.
++//
++// Clients speak Vertex (projects/{project}/locations/{location}/publishers/
++// {publisher}/models/{model}:{action}, or the Express form without
++// project/location). Accounts in the selected group are OpenAI-compatible
++// upstreams (for example the Vercel AI Gateway); requests are translated to
++// /v1/chat/completions and responses back to the Vertex wire format.
++
++const vertexUpstreamTimeout = 5 * time.Minute
++
++func vertexGoogleError(c *gin.Context, code int, message, reason string) {
++	if reason == "" {
++		reason = "ERROR"
++	}
++	c.JSON(code, gin.H{
++		"error": gin.H{
++			"code":    code,
++			"message": message,
++			"status":  vertexGoogleStatus(code),
++			"details": []any{
++				gin.H{
++					"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
++					"reason": reason,
++					"domain": "aiplatform.googleapis.com",
++				},
++			},
++		},
++	})
++}
++
++func vertexGoogleStatus(code int) string {
++	switch code {
++	case 400:
++		return "INVALID_ARGUMENT"
++	case 401:
++		return "UNAUTHENTICATED"
++	case 403:
++		return "PERMISSION_DENIED"
++	case 404:
++		return "NOT_FOUND"
++	case 408, 504:
++		return "DEADLINE_EXCEEDED"
++	case 409:
++		return "ABORTED"
++	case 413:
++		return "OUT_OF_RANGE"
++	case 429:
++		return "RESOURCE_EXHAUSTED"
++	case 499:
++		return "CANCELLED"
++	case 501:
++		return "UNIMPLEMENTED"
++	case 503:
++		return "UNAVAILABLE"
++	default:
++		return "INTERNAL"
++	}
++}
++
++func vertexModelResource(c *gin.Context, model string) string {
++	project := strings.TrimSpace(c.Param("project"))
++	location := strings.TrimSpace(c.Param("location"))
++	publisher := strings.TrimSpace(c.Param("publisher"))
++	if publisher == "" {
++		publisher = "google"
++	}
++	base := "publishers/" + publisher + "/models"
++	if project != "" && location != "" {
++		base = "projects/" + project + "/locations/" + location + "/" + base
++	}
++	return base + "/" + model
++}
++
++func vertexServedModels() []string {
++	return []string{"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-neon-fast"}
++}
++
++// VertexListModels serves GET .../publishers/{publisher}/models.
++func (h *GatewayHandler) VertexListModels(c *gin.Context) {
++	models := make([]any, 0, 8)
++	for _, m := range vertexServedModels() {
++		models = append(models, gin.H{
++			"name":                       vertexModelResource(c, m),
++			"displayName":                m,
++			"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
++		})
++	}
++	c.JSON(http.StatusOK, gin.H{"models": models})
++}
++
++// VertexGenerate serves POST .../models/{model}:{action}.
++func (h *GatewayHandler) VertexGenerate(c *gin.Context) {
++	apiKey, ok := middleware.GetAPIKeyFromContext(c)
++	if !ok || apiKey == nil {
++		vertexGoogleError(c, http.StatusUnauthorized, "Invalid API key", "UNAUTHENTICATED")
++		return
++	}
++	if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformOpenAI {
++		vertexGoogleError(c, http.StatusBadRequest, "API key group platform is not openai", "FAILED_PRECONDITION")
++		return
++	}
++
++	model, action := vertexconv.SplitModelAction(c.Param("modelAction"))
++	if model == "" || action == "" {
++		vertexGoogleError(c, http.StatusNotFound, "Missing model action", "NOT_FOUND")
++		return
++	}
++	switch action {
++	case vertexconv.ActionGenerate:
++	case vertexconv.ActionStream:
++	case "countTokens":
++		vertexGoogleError(c, http.StatusNotImplemented, "countTokens is not supported by this endpoint", "UNIMPLEMENTED")
++		return
++	default:
++		vertexGoogleError(c, http.StatusNotImplemented, "Action "+action+" is not supported", "UNIMPLEMENTED")
++		return
++	}
++
++	body, err := io.ReadAll(c.Request.Body)
++	if err != nil || len(body) == 0 {
++		vertexGoogleError(c, http.StatusBadRequest, "Request body is empty", "INVALID_ARGUMENT")
++		return
++	}
++
++	// 计费准入：与其它网关入口一致，避免未授权/超额用户继续消耗上游。
++	subscription, _ := middleware.GetSubscriptionFromContext(c)
++	if h.billingCacheService != nil {
++		if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.PlatformOpenAI); err != nil {
++			vertexGoogleError(c, http.StatusPaymentRequired, err.Error(), "BILLING_REQUIRED")
++			return
++		}
++	}
++
++	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, "", model)
++	if err != nil {
++		vertexGoogleError(c, http.StatusServiceUnavailable, "No available OpenAI-compatible accounts: "+err.Error(), "UNAVAILABLE")
++		return
++	}
++
++	upstreamModel := model
++	if mapping := account.GetModelMapping(); len(mapping) > 0 {
++		if mapped, ok := mapping[model]; ok && strings.TrimSpace(mapped) != "" {
++			upstreamModel = strings.TrimSpace(mapped)
++		}
++	}
++	// 兼容按“上游模型名”配置的映射（分组白名单只看到客户端模型名）。
++	if upstreamModel == model {
++		if resolved, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context()); ok && strings.TrimSpace(resolved) != "" {
++			upstreamModel = strings.TrimSpace(resolved)
++		}
++	}
++
++	chatBody, err := vertexconv.BuildChatRequest(body, upstreamModel)
++	if err != nil {
++		if err == vertexconv.ErrCachedContent {
++			vertexGoogleError(c, http.StatusBadRequest, err.Error(), "INVALID_ARGUMENT")
++			return
++		}
++		vertexGoogleError(c, http.StatusBadRequest, "Invalid request body: "+err.Error(), "INVALID_ARGUMENT")
++		return
++	}
++
++	candidateCount, err := vertexCandidateCount(body)
++	if err != nil {
++		vertexGoogleError(c, http.StatusBadRequest, err.Error(), "INVALID_ARGUMENT")
++		return
++	}
++
++	stream := action == vertexconv.ActionStream || c.Query("alt") == "sse"
++	result, err := h.forwardVertexRequest(c.Request.Context(), c, account, chatBody, model, upstreamModel, stream, candidateCount)
++	if err != nil {
++		var ue *vertexUpstreamError
++		if errorsAs(err, &ue) {
++			vertexGoogleError(c, ue.code, ue.message, ue.reason)
++			return
++		}
++		vertexGoogleError(c, http.StatusBadGateway, err.Error(), "UPSTREAM_ERROR")
++		return
++	}
++
++	if h.gatewayService != nil && result != nil && apiKey.User != nil {
++		if recErr := h.gatewayService.RecordUsage(c.Request.Context(), &service.RecordUsageInput{
++			Result:           result,
++			APIKey:           apiKey,
++			User:             apiKey.User,
++			Account:          account,
++			Subscription:     subscription,
++			InboundEndpoint:  c.Request.URL.Path,
++			UpstreamEndpoint: "/v1/chat/completions",
++			UserAgent:        c.Request.UserAgent(),
++			IPAddress:        c.ClientIP(),
++		}); recErr != nil {
++			// 计费记录失败不影响已完成的响应；保留日志便于对账。
++			c.Error(recErr) //nolint:errcheck // gin 收集错误供访问日志输出
++		}
++	}
++}
++
++type vertexUpstreamError struct {
++	code    int
++	message string
++	reason  string
++}
++
++func (e *vertexUpstreamError) Error() string { return e.message }
++
++func errorsAs(err error, target **vertexUpstreamError) bool {
++	ue, ok := err.(*vertexUpstreamError)
++	if ok {
++		*target = ue
++	}
++	return ok
++}
++
++// forwardVertexRequest sends the translated request upstream and writes either
++// a Vertex JSON response or a Vertex SSE stream. It returns usage for billing.
++func (h *GatewayHandler) forwardVertexRequest(ctx context.Context, c *gin.Context, account *service.Account, chatBody []byte, model, upstreamModel string, stream bool, candidateCount int) (*service.ForwardResult, error) {
++	if _, _, err := vertexUpstreamCredentials(account); err != nil {
++		return nil, err
++	}
++	if candidateCount > 1 {
++		if stream {
++			return h.forwardVertexFanoutStream(ctx, c, account, chatBody, model, upstreamModel, candidateCount)
++		}
++		return h.forwardVertexFanoutNonStream(ctx, c, account, chatBody, model, upstreamModel, candidateCount)
++	}
++	if stream {
++		chatBody = injectStreamUsage(chatBody)
++	}
++
++	reqCtx := ctx
++	var cancel context.CancelFunc
++	if !stream {
++		reqCtx, cancel = context.WithTimeout(ctx, vertexUpstreamTimeout)
++		defer cancel()
++	}
++
++	resp, err := h.doVertexUpstream(reqCtx, account, chatBody)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++
++	if !stream {
++		raw, err := io.ReadAll(resp.Body)
++		if err != nil {
++			return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to read upstream response", reason: "INTERNAL"}
++		}
++		out, err := vertexconv.ChatResponseToGemini(raw, model)
++		if err != nil {
++			return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to convert upstream response", reason: "INTERNAL"}
++		}
++		var up map[string]any
++		_ = json.Unmarshal(raw, &up)
++		result := vertexForwardResult(up, model, upstreamModel, false)
++		c.Data(http.StatusOK, "application/json", out)
++		return result, nil
++	}
++
++	c.Header("Content-Type", "text/event-stream")
++	c.Header("Cache-Control", "no-cache")
++	c.Header("Connection", "keep-alive")
++	c.Header("X-Accel-Buffering", "no")
++	c.Status(http.StatusOK)
++	c.Writer.Flush()
++
++	converter := vertexconv.NewStreamConverter()
++	reader := bufio.NewReader(resp.Body)
++	for {
++		line, readErr := reader.ReadString('\n')
++		if len(line) > 0 {
++			trimmed := strings.TrimSpace(line)
++			if strings.HasPrefix(trimmed, "data:") {
++				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
++				if payload != "" && payload != "[DONE]" {
++					var ev map[string]any
++					if json.Unmarshal([]byte(payload), &ev) == nil {
++						for _, chunk := range converter.Consume(ev) {
++							writeVertexSSE(c, chunk)
++						}
++					}
++				}
++			}
++		}
++		if readErr != nil {
++			break
++		}
++	}
++	writeVertexSSE(c, converter.Final())
++	c.Writer.Flush()
++
++	var up map[string]any
++	if usage := converter.Usage(); usage != nil {
++		up = map[string]any{"usage": usage}
++	}
++	return vertexForwardResult(up, model, upstreamModel, true), nil
++}
++
++// vertexUpstreamCredentials validates and returns the account's upstream
++// endpoint and API key.
++func vertexUpstreamCredentials(account *service.Account) (string, string, error) {
++	baseURL := strings.TrimRight(strings.TrimSpace(account.GetOpenAIBaseURL()), "/")
++	if baseURL == "" {
++		return "", "", &vertexUpstreamError{code: http.StatusBadRequest, message: "Account has no base_url configured", reason: "FAILED_PRECONDITION"}
++	}
++	apiKey := strings.TrimSpace(account.GetCredential("api_key"))
++	if apiKey == "" {
++		return "", "", &vertexUpstreamError{code: http.StatusBadRequest, message: "Account has no api_key configured", reason: "FAILED_PRECONDITION"}
++	}
++	return baseURL, apiKey, nil
++}
++
++// doVertexUpstream performs one OpenAI-compatible chat/completions call.
++func (h *GatewayHandler) doVertexUpstream(ctx context.Context, account *service.Account, chatBody []byte) (*http.Response, error) {
++	baseURL, apiKey, err := vertexUpstreamCredentials(account)
++	if err != nil {
++		return nil, err
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(chatBody))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+apiKey)
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		return nil, &vertexUpstreamError{code: http.StatusGatewayTimeout, message: "Upstream request failed: " + err.Error(), reason: "UNAVAILABLE"}
++	}
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++		resp.Body.Close()
++		msg, reason := upstreamVertexErrorMessage(raw, resp.StatusCode)
++		return nil, &vertexUpstreamError{code: resp.StatusCode, message: msg, reason: reason}
++	}
++	return resp, nil
++}
++
++// vertexCandidateCount reads generationConfig.candidateCount. Gemini allows
++// 1..8; the upstream Chat Completions API has no n support on the gateway, so
++// counts above 1 are served by fan-out.
++func vertexCandidateCount(raw []byte) (int, error) {
++	var body map[string]any
++	if err := json.Unmarshal(raw, &body); err != nil {
++		return 0, err
++	}
++	gc := vertexMap(body["generationConfig"])
++	if v, ok := gc["candidateCount"]; ok {
++		n := intOfAny(v)
++		if n < 1 || n > 8 {
++			return 0, fmt.Errorf("candidateCount must be between 1 and 8")
++		}
++		return n, nil
++	}
++	return 1, nil
++}
++
++func vertexMap(v any) map[string]any {
++	m, _ := v.(map[string]any)
++	return m
++}
++
++func vertexSlice(v any) []any {
++	s, _ := v.([]any)
++	return s
++}
++
++// stripCandidateCount removes n so one fan-out call generates one candidate.
++func stripCandidateCount(chatBody []byte) []byte {
++	var body map[string]any
++	if json.Unmarshal(chatBody, &body) != nil {
++		return chatBody
++	}
++	if _, ok := body["n"]; !ok {
++		return chatBody
++	}
++	delete(body, "n")
++	out, err := json.Marshal(body)
++	if err != nil {
++		return chatBody
++	}
++	return out
++}
++
++// forwardVertexFanoutNonStream runs candidateCount upstream calls and merges
++// their choices into one Vertex response.
++func (h *GatewayHandler) forwardVertexFanoutNonStream(ctx context.Context, c *gin.Context, account *service.Account, chatBody []byte, model, upstreamModel string, n int) (*service.ForwardResult, error) {
++	ctx, cancel := context.WithTimeout(ctx, vertexUpstreamTimeout)
++	defer cancel()
++	body := stripCandidateCount(chatBody)
++
++	ups := make([]map[string]any, n)
++	errs := make([]error, n)
++	var wg sync.WaitGroup
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			resp, err := h.doVertexUpstream(ctx, account, body)
++			if err != nil {
++				errs[i] = err
++				return
++			}
++			defer resp.Body.Close()
++			raw, err := io.ReadAll(resp.Body)
++			if err != nil {
++				errs[i] = &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to read upstream response", reason: "INTERNAL"}
++				return
++			}
++			var up map[string]any
++			if err := json.Unmarshal(raw, &up); err != nil {
++				errs[i] = &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to convert upstream response", reason: "INTERNAL"}
++				return
++			}
++			ups[i] = up
++		}(i)
++	}
++	wg.Wait()
++	for _, err := range errs {
++		if err != nil {
++			return nil, err
++		}
++	}
++
++	merged := map[string]any{}
++	choices := make([]any, 0, n)
++	usages := make([]map[string]any, 0, n)
++	providers := make([]map[string]any, 0, n)
++	for i, up := range ups {
++		if i == 0 {
++			merged["id"] = up["id"]
++			merged["model"] = up["model"]
++		}
++		usages = append(usages, vertexMap(up["usage"]))
++		ups_ := vertexSlice(up["choices"])
++		if len(ups_) == 0 {
++			continue
++		}
++		choice := vertexMap(ups_[0])
++		choice["index"] = i
++		choices = append(choices, choice)
++		providers = append(providers, vertexconv.VertexUsageOrNil(vertexMap(vertexMap(choice["message"])["provider_metadata"])))
++	}
++	merged["choices"] = choices
++	merged["usage"] = mergeFanoutClientUsage(usages)
++	if len(choices) > 0 {
++		if provider := mergeVertexProviderUsage(providers); provider != nil {
++			msg := vertexMap(vertexMap(choices[0])["message"])
++			if msg != nil {
++				msg["provider_metadata"] = provider
++			}
++		}
++	}
++	raw, err := json.Marshal(merged)
++	if err != nil {
++		return nil, err
++	}
++	out, err := vertexconv.ChatResponseToGemini(raw, model)
++	if err != nil {
++		return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to convert upstream response", reason: "INTERNAL"}
++	}
++	c.Data(http.StatusOK, "application/json", out)
++	billing := map[string]any{}
++	if u := sumOpenAIUsage(usages); u != nil {
++		billing["usage"] = u
++	}
++	return vertexForwardResult(billing, model, upstreamModel, false), nil
++}
++
++// forwardVertexFanoutStream multiplexes candidateCount upstream streams into
++// one Vertex SSE stream, rewriting each upstream choice.index to its candidate.
++func (h *GatewayHandler) forwardVertexFanoutStream(ctx context.Context, c *gin.Context, account *service.Account, chatBody []byte, model, upstreamModel string, n int) (*service.ForwardResult, error) {
++	body := injectStreamUsage(stripCandidateCount(chatBody))
++
++	c.Header("Content-Type", "text/event-stream")
++	c.Header("Cache-Control", "no-cache")
++	c.Header("Connection", "keep-alive")
++	c.Header("X-Accel-Buffering", "no")
++	c.Status(http.StatusOK)
++	c.Writer.Flush()
++
++	converter := vertexconv.NewStreamConverter()
++	usages := make([]map[string]any, n)
++	providers := make([]map[string]any, n)
++	errs := make([]error, n)
++	var mu sync.Mutex
++	var wg sync.WaitGroup
++
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			resp, err := h.doVertexUpstream(ctx, account, body)
++			if err != nil {
++				errs[i] = err
++				return
++			}
++			defer resp.Body.Close()
++			reader := bufio.NewReader(resp.Body)
++			for {
++				line, readErr := reader.ReadString('\n')
++				if len(line) > 0 {
++					trimmed := strings.TrimSpace(line)
++					if strings.HasPrefix(trimmed, "data:") {
++						payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
++						if payload != "" && payload != "[DONE]" {
++							var ev map[string]any
++							if json.Unmarshal([]byte(payload), &ev) == nil {
++								if u := vertexMap(ev["usage"]); u != nil {
++									usages[i] = u
++								}
++								for _, rawChoice := range vertexSlice(ev["choices"]) {
++									choice := vertexMap(rawChoice)
++									choice["index"] = i
++									if meta := vertexMap(vertexMap(choice["delta"])["provider_metadata"]); meta != nil {
++										if provider := vertexconv.VertexUsageOrNil(meta); provider != nil {
++											providers[i] = provider
++										}
++									}
++								}
++								mu.Lock()
++								for _, chunk := range converter.Consume(ev) {
++									writeVertexSSE(c, chunk)
++								}
++								mu.Unlock()
++							}
++						}
++					}
++				}
++				if readErr != nil {
++					break
++				}
++			}
++		}(i)
++	}
++	wg.Wait()
++
++	mu.Lock()
++	if usage := mergeFanoutClientUsage(usages); usage != nil {
++		converter.SetUsage(usage)
++	}
++	if provider := mergeVertexProviderUsage(providers); provider != nil {
++		converter.SetProviderUsage(provider)
++	}
++	writeVertexSSE(c, converter.Final())
++	c.Writer.Flush()
++	mu.Unlock()
++
++	for _, err := range errs {
++		if err != nil {
++			log.Printf("vertex fanout stream: %v", err)
++		}
++	}
++	billing := map[string]any{}
++	if u := sumOpenAIUsage(usages); u != nil {
++		billing["usage"] = u
++	}
++	return vertexForwardResult(billing, model, upstreamModel, true), nil
++}
++
++// mergeFanoutClientUsage builds the client-facing usage: the prompt is
++// processed once, candidate tokens are summed across fan-out calls.
++func mergeFanoutClientUsage(usages []map[string]any) map[string]any {
++	var first map[string]any
++	candidates, reasoning, cached := 0, 0, 0
++	for _, u := range usages {
++		if u == nil {
++			continue
++		}
++		if first == nil {
++			first = u
++			if d := vertexMap(u["prompt_tokens_details"]); d != nil {
++				cached = intOfAny(d["cached_tokens"])
++			}
++		}
++		candidates += intOfAny(u["completion_tokens"])
++		if d := vertexMap(u["completion_tokens_details"]); d != nil {
++			reasoning += intOfAny(d["reasoning_tokens"])
++		}
++	}
++	if first == nil {
++		return nil
++	}
++	prompt := intOfAny(first["prompt_tokens"])
++	out := map[string]any{
++		"prompt_tokens":     prompt,
++		"completion_tokens": candidates,
++		"total_tokens":      prompt + candidates,
++	}
++	if cached > 0 {
++		out["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
++	}
++	if reasoning > 0 {
++		out["completion_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
++	}
++	return out
++}
++
++// sumOpenAIUsage sums actual upstream usage across fan-out calls for billing.
++func sumOpenAIUsage(usages []map[string]any) map[string]any {
++	prompt, candidates, total, cached, reasoning := 0, 0, 0, 0, 0
++	seen := false
++	for _, u := range usages {
++		if u == nil {
++			continue
++		}
++		seen = true
++		prompt += intOfAny(u["prompt_tokens"])
++		candidates += intOfAny(u["completion_tokens"])
++		total += intOfAny(u["total_tokens"])
++		if d := vertexMap(u["prompt_tokens_details"]); d != nil {
++			cached += intOfAny(d["cached_tokens"])
++		}
++		if d := vertexMap(u["completion_tokens_details"]); d != nil {
++			reasoning += intOfAny(d["reasoning_tokens"])
++		}
++	}
++	if !seen {
++		return nil
++	}
++	if total == 0 {
++		total = prompt + candidates
++	}
++	out := map[string]any{"prompt_tokens": prompt, "completion_tokens": candidates, "total_tokens": total}
++	if cached > 0 {
++		out["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
++	}
++	if reasoning > 0 {
++		out["completion_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
++	}
++	return out
++}
++
++// mergeVertexProviderUsage rebuilds the native modality breakdown for a
++// multi-candidate response: prompt from the first call, candidates summed per
++// modality across calls.
++func mergeVertexProviderUsage(metas []map[string]any) map[string]any {
++	var first map[string]any
++	order := make([]string, 0, 4)
++	byModality := map[string]int{}
++	candidates, thoughts, cached := 0, 0, 0
++	for _, m := range metas {
++		if m == nil {
++			continue
++		}
++		if first == nil {
++			first = m
++			cached = intOfAny(m["cachedContentTokenCount"])
++		}
++		thoughts += intOfAny(m["thoughtsTokenCount"])
++		candidates += intOfAny(m["candidatesTokenCount"])
++		for _, rawDetail := range vertexSlice(m["candidatesTokensDetails"]) {
++			detail := vertexMap(rawDetail)
++			modality, _ := detail["modality"].(string)
++			if modality == "" {
++				continue
++			}
++			if _, ok := byModality[modality]; !ok {
++				order = append(order, modality)
++			}
++			byModality[modality] += intOfAny(detail["tokenCount"])
++		}
++	}
++	if first == nil {
++		return nil
++	}
++	details := make([]any, 0, len(order))
++	for _, modality := range order {
++		details = append(details, map[string]any{"modality": modality, "tokenCount": byModality[modality]})
++	}
++	prompt := intOfAny(first["promptTokenCount"])
++	usage := map[string]any{
++		"promptTokenCount":        prompt,
++		"candidatesTokenCount":    candidates,
++		"totalTokenCount":         prompt + candidates + thoughts,
++		"promptTokensDetails":     vertexSlice(first["promptTokensDetails"]),
++		"candidatesTokensDetails": details,
++		"cacheTokensDetails":      []any{},
++	}
++	if cached > 0 {
++		usage["cachedContentTokenCount"] = cached
++	}
++	if thoughts > 0 {
++		usage["thoughtsTokenCount"] = thoughts
++	}
++	return map[string]any{"vertex": map[string]any{"usageMetadata": usage}}
++}
++
++func writeVertexSSE(c *gin.Context, payload map[string]any) {
++	raw, err := json.Marshal(payload)
++	if err != nil {
++		return
++	}
++	c.Writer.WriteString("data: " + string(raw) + "\n\n")
++	c.Writer.Flush()
++}
++
++func injectStreamUsage(chatBody []byte) []byte {
++	var body map[string]any
++	if err := json.Unmarshal(chatBody, &body); err != nil {
++		return chatBody
++	}
++	body["stream"] = true
++	body["stream_options"] = map[string]any{"include_usage": true}
++	out, err := json.Marshal(body)
++	if err != nil {
++		return chatBody
++	}
++	return out
++}
++
++func upstreamVertexErrorMessage(raw []byte, status int) (string, string) {
++	var body map[string]any
++	if err := json.Unmarshal(raw, &body); err == nil {
++		if e, ok := body["error"].(map[string]any); ok {
++			msg, _ := e["message"].(string)
++			reason, _ := e["code"].(string)
++			if reason == "" {
++				reason, _ = e["type"].(string)
++			}
++			if msg != "" {
++				return msg, reason
++			}
++		}
++	}
++	msg := strings.TrimSpace(string(raw))
++	if len(msg) > 500 {
++		msg = msg[:500]
++	}
++	if msg == "" {
++		msg = http.StatusText(status)
++	}
++	return msg, "UPSTREAM_ERROR"
++}
++
++func vertexForwardResult(up map[string]any, model, upstreamModel string, stream bool) *service.ForwardResult {
++	usage := service.ClaudeUsage{}
++	u := upstreamUsage(up)
++	if u != nil {
++		usage.InputTokens = intOfAny(u["prompt_tokens"])
++		usage.OutputTokens = intOfAny(u["completion_tokens"])
++		if d, ok := u["prompt_tokens_details"].(map[string]any); ok {
++			usage.CacheReadInputTokens = intOfAny(d["cached_tokens"])
++		}
++	} else {
++		// 上游既没有 OpenAI usage 也没有 provider usage：记录会变成 0，
++		// 必须留下可检索的痕迹，避免静默少计费。
++		log.Printf("vertex: upstream returned no usage (model=%s upstream_model=%s stream=%v)", model, upstreamModel, stream)
++	}
++	return &service.ForwardResult{
++		Usage:         usage,
++		Model:         model,
++		UpstreamModel: upstreamModel,
++		Stream:        stream,
++	}
++}
++
++// upstreamUsage prefers the OpenAI usage object and falls back to the
++// Gemini-native usageMetadata that Vercel attaches under
++// provider_metadata.vertex (with thinking tokens folded back into output).
++func upstreamUsage(up map[string]any) map[string]any {
++	if up == nil {
++		return nil
++	}
++	if u, ok := up["usage"].(map[string]any); ok && u != nil {
++		return u
++	}
++	choices, _ := up["choices"].([]any)
++	if len(choices) == 0 {
++		return nil
++	}
++	choice, _ := choices[0].(map[string]any)
++	msg, _ := choice["message"].(map[string]any)
++	meta, _ := msg["provider_metadata"].(map[string]any)
++	if meta == nil {
++		return nil
++	}
++	return vertexconv.ProviderUsageFromVertex(vertexconv.VertexUsageOrNil(meta))
++}
++
++func intOfAny(v any) int {
++	switch n := v.(type) {
++	case float64:
++		return int(n)
++	case int:
++		return n
++	default:
++		return 0
++	}
++}
+diff --git a/backend/internal/pkg/vertexconv/vertexconv.go b/backend/internal/pkg/vertexconv/vertexconv.go
+new file mode 100644
+index 000000000..1019c711b
+--- /dev/null
++++ b/backend/internal/pkg/vertexconv/vertexconv.go
+@@ -0,0 +1,905 @@
++// Package vertexconv translates between the Vertex AI (Gemini) wire format and
++// OpenAI Chat Completions, so the gateway can expose a Vertex-compatible facade
++// on top of OpenAI-compatible upstream accounts.
++package vertexconv
++
++import (
++	"encoding/json"
++	"errors"
++	"sort"
++	"strings"
++)
++
++// ErrCachedContent is returned when a request references a cached content
++// resource, which OpenAI-compatible upstreams cannot serve.
++var ErrCachedContent = errors.New("cachedContent is not supported by this upstream")
++
++const (
++	// ActionGenerate is the non-streaming generate action.
++	ActionGenerate = "generateContent"
++	// ActionStream is the streaming generate action.
++	ActionStream = "streamGenerateContent"
++	// ActionCountTokens is the token counting action.
++	ActionCountTokens = "countTokens"
++)
++
++// SplitModelAction splits "model:action". A trailing action is optional for
++// model metadata requests.
++func SplitModelAction(s string) (model, action string) {
++	s = strings.TrimPrefix(strings.TrimSpace(s), "/")
++	if i := strings.LastIndex(s, ":"); i > 0 {
++		return s[:i], s[i+1:]
++	}
++	return s, ""
++}
++
++// BuildChatRequest converts a Vertex generateContent request body into an
++// OpenAI chat/completions request body.
++func BuildChatRequest(raw []byte, upstreamModel string) ([]byte, error) {
++	var body map[string]any
++	if err := json.Unmarshal(raw, &body); err != nil {
++		return nil, err
++	}
++	if v, ok := body["cachedContent"].(string); ok && strings.TrimSpace(v) != "" {
++		return nil, ErrCachedContent
++	}
++
++	messages := make([]any, 0, 4)
++	if sys := partsText(body["systemInstruction"]); sys != "" {
++		messages = append(messages, map[string]any{"role": "system", "content": sys})
++	}
++
++	callIDByName := map[string]string{}
++	seq := 0
++
++	for _, c := range asSlice(body["contents"]) {
++		cm := asMap(c)
++		var texts, images []any
++		var toolCalls, toolMsgs []any
++		var textSig string
++		for _, p := range asSlice(cm["parts"]) {
++			pm := asMap(p)
++			if t, ok := pm["text"].(string); ok {
++				// thought=true 的 part 是模型的思考过程，不是答案；回传上游会污染
++				// assistant 内容，Gemini 也只要求回传签名，不要求回传思考文本。
++				// 签名必须保留：它既可能挂在可见文本上，也可能挂在空文本/思考 part 上。
++				if sig := thoughtSignatureOf(pm); sig != "" {
++					textSig = sig
++				}
++				if th, _ := pm["thought"].(bool); th || t == "" {
++					continue
++				}
++				texts = append(texts, t)
++				continue
++			}
++			if inline := asMap(pm["inlineData"]); inline != nil {
++				if data, ok := inline["data"].(string); ok && data != "" {
++					mime, _ := inline["mimeType"].(string)
++					if mime == "" {
++						mime = "application/octet-stream"
++					}
++					images = append(images, "data:"+mime+";base64,"+data)
++				}
++				continue
++			}
++			if fd := asMap(pm["fileData"]); fd != nil {
++				// OpenAI Chat Completions 只接受 image_url；HTTP(S) 图片 URI 直接透传。
++				uri, _ := fd["fileUri"].(string)
++				mime, _ := fd["mimeType"].(string)
++				if uri != "" && strings.HasPrefix(mime, "image/") &&
++					(strings.HasPrefix(uri, "https://") || strings.HasPrefix(uri, "http://")) {
++					images = append(images, uri)
++				}
++				continue
++			}
++			if fc := asMap(pm["functionCall"]); fc != nil {
++				name, _ := fc["name"].(string)
++				id, _ := fc["id"].(string)
++				if id == "" {
++					seq++
++					id = "call_" + itoa(seq)
++				}
++				callIDByName[name] = id
++				args := fc["args"]
++				if args == nil {
++					args = map[string]any{}
++				}
++				rawArgs, _ := json.Marshal(args)
++				tc := map[string]any{
++					"id":   id,
++					"type": "function",
++					"function": map[string]any{
++						"name":      name,
++						"arguments": string(rawArgs),
++					},
++				}
++				// Gemini 思考模型的 thoughtSignature 必须原样回传；OpenAI 兼容层
++				// 把它放在 tool_calls[].extra_content.google.thought_signature。
++				if sig := thoughtSignatureOf(pm); sig != "" {
++					tc["extra_content"] = map[string]any{
++						"google": map[string]any{"thought_signature": sig},
++					}
++				}
++				toolCalls = append(toolCalls, tc)
++				continue
++			}
++			if fr := asMap(pm["functionResponse"]); fr != nil {
++				name, _ := fr["name"].(string)
++				id, _ := fr["id"].(string)
++				if id == "" {
++					id = callIDByName[name]
++				}
++				if id == "" {
++					seq++
++					id = "call_" + itoa(seq)
++				}
++				resp := fr["response"]
++				if resp == nil {
++					resp = map[string]any{}
++				}
++				rawResp, _ := json.Marshal(resp)
++				toolMsgs = append(toolMsgs, map[string]any{
++					"role":         "tool",
++					"tool_call_id": id,
++					"content":      string(rawResp),
++				})
++			}
++		}
++
++		messages = append(messages, toolMsgs...)
++		if len(texts) == 0 && len(images) == 0 && len(toolCalls) == 0 && textSig == "" {
++			continue
++		}
++
++		role := "user"
++		if r, _ := cm["role"].(string); r == "model" {
++			role = "assistant"
++		}
++		msg := map[string]any{"role": role}
++		switch {
++		case len(images) > 0:
++			content := make([]any, 0, len(texts)+len(images))
++			for _, t := range texts {
++				content = append(content, map[string]any{"type": "text", "text": t})
++			}
++			for _, u := range images {
++				content = append(content, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u}})
++			}
++			msg["content"] = content
++		case len(texts) > 0:
++			var b strings.Builder
++			for _, t := range texts {
++				b.WriteString(t.(string))
++			}
++			msg["content"] = b.String()
++		default:
++			msg["content"] = nil
++		}
++		if len(toolCalls) > 0 {
++			msg["tool_calls"] = toolCalls
++		}
++		// 文本 part 的思考签名对称映射回 OpenAI 兼容层的 encrypted reasoning。
++		if textSig != "" {
++			msg["reasoning_details"] = []any{map[string]any{
++				"type":   "reasoning.encrypted",
++				"data":   textSig,
++				"format": "google-gemini-v1",
++			}}
++		}
++		messages = append(messages, msg)
++	}
++
++	req := map[string]any{"model": upstreamModel, "messages": messages}
++
++	if gc := asMap(body["generationConfig"]); gc != nil {
++		copyIfPresent(req, "temperature", gc, "temperature")
++		copyIfPresent(req, "top_p", gc, "topP")
++		copyIfPresent(req, "top_k", gc, "topK")
++		copyIfPresent(req, "max_tokens", gc, "maxOutputTokens")
++		copyIfPresent(req, "n", gc, "candidateCount")
++		copyIfPresent(req, "presence_penalty", gc, "presencePenalty")
++		copyIfPresent(req, "frequency_penalty", gc, "frequencyPenalty")
++		copyIfPresent(req, "seed", gc, "seed")
++		if stops := asSlice(gc["stopSequences"]); len(stops) > 0 {
++			req["stop"] = stops
++		}
++		if mime, _ := gc["responseMimeType"].(string); mime == "application/json" {
++			req["response_format"] = map[string]any{"type": "json_object"}
++		}
++	}
++
++	var decls []any
++	for _, t := range asSlice(body["tools"]) {
++		decls = append(decls, asSlice(asMap(t)["functionDeclarations"])...)
++	}
++	if len(decls) > 0 {
++		tools := make([]any, 0, len(decls))
++		for _, d := range decls {
++			dm := asMap(d)
++			params := dm["parameters"]
++			if params == nil {
++				params = map[string]any{"type": "object", "properties": map[string]any{}}
++			}
++			tools = append(tools, map[string]any{
++				"type": "function",
++				"function": map[string]any{
++					"name":        dm["name"],
++					"description": dm["description"],
++					"parameters":  stripSchema(params),
++				},
++			})
++		}
++		req["tools"] = tools
++
++		mode := ""
++		var allowed []any
++		if tc := asMap(body["toolConfig"]); tc != nil {
++			if fcc := asMap(tc["functionCallingConfig"]); fcc != nil {
++				mode, _ = fcc["mode"].(string)
++				allowed = asSlice(fcc["allowedFunctionNames"])
++			}
++		}
++		switch mode {
++		case "NONE":
++			req["tool_choice"] = "none"
++		case "ANY":
++			if len(allowed) == 1 {
++				if name, _ := allowed[0].(string); name != "" {
++					req["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": name}}
++				} else {
++					req["tool_choice"] = "required"
++				}
++			} else {
++				req["tool_choice"] = "required"
++			}
++		default:
++			req["tool_choice"] = "auto"
++		}
++	}
++
++	return json.Marshal(req)
++}
++
++// ChatResponseToGemini converts a non-streaming OpenAI chat/completions
++// response into a Vertex generateContent response.
++func ChatResponseToGemini(raw []byte, model string) ([]byte, error) {
++	var up map[string]any
++	if err := json.Unmarshal(raw, &up); err != nil {
++		return nil, err
++	}
++	choices := asSlice(up["choices"])
++	candidates := make([]any, 0, len(choices))
++	var providerUsage map[string]any
++	for i, c := range choices {
++		choice := asMap(c)
++		candidates = append(candidates, candidateFromChoice(choice, i))
++		if providerUsage == nil {
++			providerUsage = VertexUsageOrNil(asMap(asMap(choice["message"])["provider_metadata"]))
++		}
++	}
++	if len(candidates) == 0 {
++		candidates = append(candidates, emptyCandidate(0))
++	}
++
++	out := map[string]any{"candidates": candidates}
++	if m, _ := up["model"].(string); m != "" {
++		out["modelVersion"] = stripPublisherPrefix(m)
++	} else {
++		out["modelVersion"] = model
++	}
++	if id, _ := up["id"].(string); id != "" {
++		out["responseId"] = id
++	}
++	if usage := UsageFromOpenAI(asMap(up["usage"])); usage != nil {
++		out["usageMetadata"] = mergeProviderUsageDetails(usage, providerUsage)
++	} else if providerUsage != nil {
++		out["usageMetadata"] = providerUsage
++	}
++	return json.Marshal(out)
++}
++
++// candidateFromChoice builds one Vertex candidate from one OpenAI choice.
++// pos is the array position, used when the upstream omits choice.index.
++func candidateFromChoice(choice map[string]any, pos int) map[string]any {
++	msg := asMap(choice["message"])
++	parts := make([]any, 0, 2)
++	if r := reasoningText(msg); r != "" {
++		parts = append(parts, map[string]any{"text": r, "thought": true})
++	}
++	if s, ok := msg["content"].(string); ok && s != "" {
++		parts = append(parts, map[string]any{"text": s})
++	} else {
++		for _, c := range asSlice(msg["content"]) {
++			cm := asMap(c)
++			if t, _ := cm["text"].(string); t != "" {
++				parts = append(parts, map[string]any{"text": t})
++				continue
++			}
++			if img := asMap(cm["image_url"]); img != nil {
++				if u, _ := img["url"].(string); u != "" {
++					if inline := inlineDataFromDataURL(u); inline != nil {
++						parts = append(parts, inline)
++					}
++				}
++			}
++		}
++	}
++	for _, tc := range asSlice(msg["tool_calls"]) {
++		tcm := asMap(tc)
++		fn := asMap(tcm["function"])
++		name, _ := fn["name"].(string)
++		args := map[string]any{}
++		if raw, ok := fn["arguments"].(string); ok && raw != "" {
++			_ = json.Unmarshal([]byte(raw), &args)
++		}
++		fc := map[string]any{"name": name, "args": args}
++		if id, _ := tcm["id"].(string); id != "" {
++			fc["id"] = id
++		}
++		part := map[string]any{"functionCall": fc}
++		if sig := thoughtSignatureOf(tcm); sig != "" {
++			part["thoughtSignature"] = sig
++		}
++		parts = append(parts, part)
++	}
++	// 文本回复的思考签名：上游放在 reasoning_details[].type=reasoning.encrypted，
++	// Vertex 侧对应首个可见 text part 的 thoughtSignature。
++	if sig := encryptedReasoningSignature(msg); sig != "" {
++		attached := false
++		for _, p := range parts {
++			pm := asMap(p)
++			if _, ok := pm["text"]; !ok {
++				continue
++			}
++			if th, _ := pm["thought"].(bool); th {
++				continue
++			}
++			pm["thoughtSignature"] = sig
++			attached = true
++			break
++		}
++		if !attached {
++			// 没有可见文本/工具调用可挂载时，用 thought part 承载签名；
++			// 空 text part 会被部分 SDK 拒绝，也会让签名看起来挂在空串上。
++			parts = append(parts, map[string]any{"thought": true, "thoughtSignature": sig})
++		}
++	}
++	if len(parts) == 0 {
++		parts = append(parts, map[string]any{"text": ""})
++	}
++	index := pos
++	if v, ok := choice["index"]; ok {
++		index = intOf(v)
++	}
++	return map[string]any{
++		"content":      map[string]any{"role": "model", "parts": parts},
++		"finishReason": finishReason(choice["finish_reason"]),
++		"index":        index,
++	}
++}
++
++// emptyCandidate preserves the previous behavior for responses without any
++// choices: one empty candidate so clients always get a content object.
++func emptyCandidate(index int) map[string]any {
++	return map[string]any{
++		"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": ""}}},
++		"finishReason": finishReason(nil),
++		"index":        index,
++	}
++}
++
++// mergeProviderUsageDetails overlays native modality breakdowns that gateways
++// such as Vercel expose under provider_metadata.vertex.usageMetadata. Counts
++// stay OpenAI-derived so billing and the client-facing total agree.
++func mergeProviderUsageDetails(base, provider map[string]any) map[string]any {
++	if base == nil || provider == nil {
++		return base
++	}
++	for _, k := range []string{"promptTokensDetails", "cacheTokensDetails", "candidatesTokensDetails", "toolUsePromptTokensDetails"} {
++		if v := asSlice(provider[k]); len(v) > 0 {
++			base[k] = v
++		}
++	}
++	for _, k := range []string{"thoughtsTokenCount", "toolUsePromptTokenCount", "cachedContentTokenCount"} {
++		if v, ok := provider[k]; ok && v != nil {
++			base[k] = v
++		}
++	}
++	return base
++}
++
++// UsageFromOpenAI maps OpenAI usage to Vertex usageMetadata. Detail fields are
++// always arrays (never null): proto JSON parsers reject null for repeated
++// fields.
++func UsageFromOpenAI(u map[string]any) map[string]any {
++	if u == nil {
++		return nil
++	}
++	p := intOf(u["prompt_tokens"])
++	c := intOf(u["completion_tokens"])
++	t := intOf(u["total_tokens"])
++	if t == 0 {
++		t = p + c
++	}
++	cached := 0
++	if details := asMap(u["prompt_tokens_details"]); details != nil {
++		cached = intOf(details["cached_tokens"])
++	}
++	reasoning := 0
++	if details := asMap(u["completion_tokens_details"]); details != nil {
++		reasoning = intOf(details["reasoning_tokens"])
++	}
++	cacheDetails := []any{}
++	if cached > 0 {
++		cacheDetails = append(cacheDetails, map[string]any{"modality": "TEXT", "tokenCount": cached})
++	}
++	// Gemini keeps thinking tokens out of candidatesTokenCount and reports them
++	// as thoughtsTokenCount; OpenAI folds them into completion_tokens.
++	candidates := c - reasoning
++	if candidates < 0 {
++		candidates = 0
++	}
++	out := map[string]any{
++		"promptTokenCount":        p,
++		"candidatesTokenCount":    candidates,
++		"totalTokenCount":         t,
++		"cachedContentTokenCount": cached,
++		"promptTokensDetails":     []any{map[string]any{"modality": "TEXT", "tokenCount": p}},
++		"candidatesTokensDetails": []any{map[string]any{"modality": "TEXT", "tokenCount": candidates}},
++		"cacheTokensDetails":      cacheDetails,
++	}
++	if reasoning > 0 {
++		out["thoughtsTokenCount"] = reasoning
++	}
++	return out
++}
++
++// ProviderUsageFromVertex converts the Gemini-native usageMetadata that some
++// OpenAI-compatible gateways (Vercel AI Gateway) attach under
++// provider_metadata.vertex.usageMetadata into OpenAI-style usage counts, so it
++// can serve as a billing fallback when the upstream omits the usage object.
++func ProviderUsageFromVertex(m map[string]any) map[string]any {
++	if m == nil {
++		return nil
++	}
++	p := intOf(m["promptTokenCount"])
++	c := intOf(m["candidatesTokenCount"])
++	th := intOf(m["thoughtsTokenCount"])
++	cached := intOf(m["cachedContentTokenCount"])
++	total := intOf(m["totalTokenCount"])
++	if total == 0 {
++		total = p + c + th
++	}
++	u := map[string]any{
++		"prompt_tokens":     p,
++		"completion_tokens": c + th,
++		"total_tokens":      total,
++	}
++	if cached > 0 {
++		u["prompt_tokens_details"] = map[string]any{"cached_tokens": cached}
++	}
++	if th > 0 {
++		u["completion_tokens_details"] = map[string]any{"reasoning_tokens": th}
++	}
++	return u
++}
++
++// VertexUsageOrNil returns the Gemini-native usageMetadata carried by an
++// OpenAI-compatible response's provider_metadata.vertex block, with detail
++// arrays guaranteed non-nil.
++func VertexUsageOrNil(providerMeta map[string]any) map[string]any {
++	vertex := asMap(providerMeta["vertex"])
++	if vertex == nil {
++		return nil
++	}
++	u := asMap(vertex["usageMetadata"])
++	if u == nil {
++		return nil
++	}
++	if v, ok := u["promptTokensDetails"]; !ok || v == nil {
++		u["promptTokensDetails"] = []any{}
++	}
++	if v, ok := u["candidatesTokensDetails"]; !ok || v == nil {
++		u["candidatesTokensDetails"] = []any{}
++	}
++	if v, ok := u["cacheTokensDetails"]; !ok || v == nil {
++		u["cacheTokensDetails"] = []any{}
++	}
++	return u
++}
++
++// StreamConverter turns OpenAI chat/completions SSE events into Vertex
++// generateContent response chunks.
++type StreamConverter struct {
++	cands         map[int]*candidateState
++	usage         map[string]any
++	providerUsage map[string]any
++	responseID    string
++	model         string
++}
++
++// candidateState accumulates the per-candidate output of one OpenAI stream.
++// OpenAI streams interleave candidates by choice.index; Vertex expects one
++// candidate object per index.
++type candidateState struct {
++	toolAcc map[int]*toolCall
++	textSig string
++	finish  string
++}
++
++type toolCall struct {
++	id   string
++	name string
++	sig  string
++	args strings.Builder
++}
++
++// encryptedReasoningSignature returns the Gemini thought signature carried in
++// OpenAI-compatible reasoning_details (type=reasoning.encrypted).
++func encryptedReasoningSignature(m map[string]any) string {
++	for _, rd := range asSlice(m["reasoning_details"]) {
++		r := asMap(rd)
++		typ, _ := r["type"].(string)
++		if typ != "reasoning.encrypted" {
++			continue
++		}
++		if s, _ := r["data"].(string); s != "" {
++			return s
++		}
++	}
++	return ""
++}
++
++// reasoningText returns OpenAI-compatible reasoning text if the upstream
++// exposes it (reasoning_content is the AI Gateway/DeepSeek spelling).
++func reasoningText(m map[string]any) string {
++	for _, key := range []string{"reasoning_content", "reasoning"} {
++		if s, _ := m[key].(string); s != "" {
++			return s
++		}
++	}
++	return ""
++}
++
++// inlineDataFromDataURL converts a data: URL into a Vertex inlineData part.
++func inlineDataFromDataURL(u string) map[string]any {
++	if !strings.HasPrefix(u, "data:") {
++		return nil
++	}
++	rest := strings.TrimPrefix(u, "data:")
++	comma := strings.Index(rest, ",")
++	if comma < 0 {
++		return nil
++	}
++	meta := rest[:comma]
++	if !strings.Contains(meta, ";base64") {
++		return nil
++	}
++	mime := strings.SplitN(meta, ";", 2)[0]
++	data := rest[comma+1:]
++	if mime == "" || data == "" {
++		return nil
++	}
++	return map[string]any{"inlineData": map[string]any{"mimeType": mime, "data": data}}
++}
++
++// thoughtSignatureOf returns a Gemini thought signature from either the Vertex
++// shape (part.thoughtSignature) or the OpenAI-compatible shape used by the
++// upstream (extra_content.google.thought_signature / thought_signature).
++func thoughtSignatureOf(m map[string]any) string {
++	if m == nil {
++		return ""
++	}
++	if sig, _ := m["thoughtSignature"].(string); sig != "" {
++		return sig
++	}
++	if sig, _ := m["thought_signature"].(string); sig != "" {
++		return sig
++	}
++	if ec := asMap(m["extra_content"]); ec != nil {
++		if g := asMap(ec["google"]); g != nil {
++			if sig, _ := g["thought_signature"].(string); sig != "" {
++				return sig
++			}
++		}
++	}
++	return ""
++}
++
++// stripPublisherPrefix removes the gateway's publisher prefix ("google/") so
++// modelVersion matches the native Vertex shape.
++func stripPublisherPrefix(m string) string {
++	return strings.TrimPrefix(m, "google/")
++}
++
++// NewStreamConverter returns a converter for one stream.
++func NewStreamConverter() *StreamConverter {
++	return &StreamConverter{cands: map[int]*candidateState{}}
++}
++
++func (s *StreamConverter) state(index int) *candidateState {
++	st := s.cands[index]
++	if st == nil {
++		st = &candidateState{toolAcc: map[int]*toolCall{}}
++		s.cands[index] = st
++	}
++	return st
++}
++
++// Consume handles one OpenAI SSE event and returns zero or more Vertex chunks.
++func (s *StreamConverter) Consume(ev map[string]any) []map[string]any {
++	if id, _ := ev["id"].(string); id != "" {
++		s.responseID = id
++	}
++	if m, _ := ev["model"].(string); m != "" {
++		s.model = m
++	}
++	if u := asMap(ev["usage"]); u != nil {
++		s.usage = u
++	}
++	var out []map[string]any
++	for _, c := range asSlice(ev["choices"]) {
++		choice := asMap(c)
++		if choice == nil {
++			continue
++		}
++		index := intOf(choice["index"])
++		st := s.state(index)
++		delta := asMap(choice["delta"])
++		if meta := asMap(delta["provider_metadata"]); meta != nil {
++			if provider := VertexUsageOrNil(meta); provider != nil {
++				s.providerUsage = provider
++			}
++		}
++		if delta != nil {
++			if text, ok := delta["content"].(string); ok && text != "" {
++				out = append(out, textChunk(index, text, false))
++			}
++			if r := reasoningText(delta); r != "" {
++				out = append(out, textChunk(index, r, true))
++			}
++			if sig := encryptedReasoningSignature(delta); sig != "" {
++				st.textSig = sig
++			}
++			for _, tc := range asSlice(delta["tool_calls"]) {
++				tcm := asMap(tc)
++				tidx := intOf(tcm["index"])
++				acc := st.toolAcc[tidx]
++				if acc == nil {
++					acc = &toolCall{}
++					st.toolAcc[tidx] = acc
++				}
++				if id, _ := tcm["id"].(string); id != "" {
++					acc.id = id
++				}
++				if fn := asMap(tcm["function"]); fn != nil {
++					if name, _ := fn["name"].(string); name != "" {
++						acc.name = name
++					}
++					if args, _ := fn["arguments"].(string); args != "" {
++						acc.args.WriteString(args)
++					}
++				}
++				if sig := thoughtSignatureOf(tcm); sig != "" {
++					acc.sig = sig
++				}
++			}
++		}
++		if fr, ok := choice["finish_reason"].(string); ok && fr != "" {
++			st.finish = fr
++		}
++	}
++	return out
++}
++
++// textChunk builds one streamed content chunk for a specific candidate.
++func textChunk(index int, text string, thought bool) map[string]any {
++	part := map[string]any{"text": text}
++	if thought {
++		part["thought"] = true
++	}
++	return map[string]any{
++		"candidates": []any{map[string]any{
++			"content": map[string]any{"role": "model", "parts": []any{part}},
++			"index":   index,
++		}},
++	}
++}
++
++// Final emits the closing chunk with tool calls, finish reasons and usage.
++func (s *StreamConverter) Final() map[string]any {
++	indexes := make([]int, 0, len(s.cands))
++	for idx := range s.cands {
++		indexes = append(indexes, idx)
++	}
++	sort.Ints(indexes)
++	candidates := make([]any, 0, len(indexes))
++	for _, idx := range indexes {
++		candidates = append(candidates, candidateFinal(idx, s.cands[idx]))
++	}
++	if len(candidates) == 0 {
++		candidates = append(candidates, map[string]any{
++			"content":      map[string]any{"role": "model", "parts": []any{}},
++			"finishReason": finishReason(nil),
++			"index":        0,
++		})
++	}
++	last := map[string]any{"candidates": candidates}
++	if usage := UsageFromOpenAI(s.usage); usage != nil {
++		last["usageMetadata"] = mergeProviderUsageDetails(usage, s.providerUsage)
++	} else if s.providerUsage != nil {
++		last["usageMetadata"] = s.providerUsage
++	}
++	if s.model != "" {
++		last["modelVersion"] = stripPublisherPrefix(s.model)
++	}
++	if s.responseID != "" {
++		last["responseId"] = s.responseID
++	}
++	return last
++}
++
++// candidateFinal builds the closing candidate object for one stream index.
++func candidateFinal(index int, st *candidateState) map[string]any {
++	parts := make([]any, 0, len(st.toolAcc))
++	toolIndexes := make([]int, 0, len(st.toolAcc))
++	for idx := range st.toolAcc {
++		toolIndexes = append(toolIndexes, idx)
++	}
++	sort.Ints(toolIndexes)
++	for _, idx := range toolIndexes {
++		acc := st.toolAcc[idx]
++		args := map[string]any{}
++		if raw := acc.args.String(); raw != "" {
++			_ = json.Unmarshal([]byte(raw), &args)
++		}
++		fc := map[string]any{"name": acc.name, "args": args}
++		if acc.id != "" {
++			fc["id"] = acc.id
++		}
++		part := map[string]any{"functionCall": fc}
++		if acc.sig != "" {
++			part["thoughtSignature"] = acc.sig
++		}
++		parts = append(parts, part)
++	}
++	if st.textSig != "" {
++		if len(parts) > 0 {
++			asMap(parts[0])["thoughtSignature"] = st.textSig
++		} else {
++			parts = append(parts, map[string]any{"thoughtSignature": st.textSig})
++		}
++	}
++	return map[string]any{
++		"content":      map[string]any{"role": "model", "parts": parts},
++		"finishReason": finishReason(st.finish),
++		"index":        index,
++	}
++}
++
++// SetUsage overrides the client-facing usage, used when several fan-out
++// streams are merged into one response.
++func (s *StreamConverter) SetUsage(u map[string]any) { s.usage = u }
++
++// SetProviderUsage overrides the native modality details used for the
++// client-facing usageMetadata.
++func (s *StreamConverter) SetProviderUsage(u map[string]any) { s.providerUsage = u }
++
++// Usage returns the last upstream usage seen on the stream, normalized to
++// OpenAI-style counts. It falls back to the Gemini-native provider usage when
++// the gateway omits the OpenAI usage object (otherwise billing would see zero).
++func (s *StreamConverter) Usage() map[string]any {
++	if s.usage != nil {
++		return s.usage
++	}
++	if s.providerUsage != nil {
++		return ProviderUsageFromVertex(s.providerUsage)
++	}
++	return nil
++}
++
++// ProviderUsage returns the raw Gemini-native usageMetadata seen on the stream
++// (may be nil), used for the client-facing response when OpenAI usage is absent.
++func (s *StreamConverter) ProviderUsage() map[string]any { return s.providerUsage }
++
++// ---- helpers ------------------------------------------------------------
++
++func firstChoice(ev map[string]any) map[string]any {
++	choices := asSlice(ev["choices"])
++	if len(choices) == 0 {
++		return nil
++	}
++	return asMap(choices[0])
++}
++
++func finishReason(v any) string {
++	s, _ := v.(string)
++	switch s {
++	case "length":
++		return "MAX_TOKENS"
++	case "content_filter":
++		return "SAFETY"
++	default:
++		return "STOP"
++	}
++}
++
++func partsText(v any) string {
++	inst := asMap(v)
++	if inst == nil {
++		return ""
++	}
++	var b strings.Builder
++	for _, p := range asSlice(inst["parts"]) {
++		if t, ok := asMap(p)["text"].(string); ok {
++			b.WriteString(t)
++		}
++	}
++	return b.String()
++}
++
++func copyIfPresent(dst map[string]any, dstKey string, src map[string]any, srcKey string) {
++	if v, ok := src[srcKey]; ok && v != nil {
++		dst[dstKey] = v
++	}
++}
++
++func stripSchema(v any) any {
++	switch t := v.(type) {
++	case []any:
++		out := make([]any, len(t))
++		for i, item := range t {
++			out[i] = stripSchema(item)
++		}
++		return out
++	case map[string]any:
++		out := make(map[string]any, len(t))
++		for k, item := range t {
++			if k == "$schema" {
++				continue
++			}
++			out[k] = stripSchema(item)
++		}
++		return out
++	default:
++		return v
++	}
++}
++
++func asMap(v any) map[string]any {
++	m, _ := v.(map[string]any)
++	return m
++}
++
++func asSlice(v any) []any {
++	s, _ := v.([]any)
++	return s
++}
++
++func intOf(v any) int {
++	switch n := v.(type) {
++	case float64:
++		return int(n)
++	case int:
++		return n
++	case json.Number:
++		i, _ := n.Int64()
++		return int(i)
++	default:
++		return 0
++	}
++}
++
++func itoa(n int) string {
++	if n == 0 {
++		return "0"
++	}
++	var buf [20]byte
++	i := len(buf)
++	for n > 0 {
++		i--
++		buf[i] = byte('0' + n%10)
++		n /= 10
++	}
++	return string(buf[i:])
++}
+diff --git a/backend/internal/pkg/vertexconv/vertexconv_test.go b/backend/internal/pkg/vertexconv/vertexconv_test.go
+new file mode 100644
+index 000000000..81980c3f9
+--- /dev/null
++++ b/backend/internal/pkg/vertexconv/vertexconv_test.go
+@@ -0,0 +1,880 @@
++package vertexconv
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func mustJSON(t *testing.T, v any) []byte {
++	t.Helper()
++	b, err := json.Marshal(v)
++	if err != nil {
++		t.Fatalf("marshal: %v", err)
++	}
++	return b
++}
++
++func TestSplitModelAction(t *testing.T) {
++	model, action := SplitModelAction("/gemini-4-argon:generateContent")
++	if model != "gemini-4-argon" || action != "generateContent" {
++		t.Fatalf("got %q %q", model, action)
++	}
++	model, action = SplitModelAction("gemini-4-argon")
++	if model != "gemini-4-argon" || action != "" {
++		t.Fatalf("got %q %q", model, action)
++	}
++}
++
++func TestBuildChatRequestBasic(t *testing.T) {
++	body := mustJSON(t, map[string]any{
++		"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": "be brief"}}},
++		"contents": []any{
++			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}},
++		},
++		"generationConfig": map[string]any{"temperature": 0.2, "maxOutputTokens": 64, "stopSequences": []any{"END"}},
++	})
++	out, err := BuildChatRequest(body, "google/gemini-4-argon")
++	if err != nil {
++		t.Fatalf("build: %v", err)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(out, &req); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if req["model"] != "google/gemini-4-argon" {
++		t.Fatalf("model=%v", req["model"])
++	}
++	if req["max_tokens"] != float64(64) {
++		t.Fatalf("max_tokens=%v", req["max_tokens"])
++	}
++	msgs := req["messages"].([]any)
++	if len(msgs) != 2 {
++		t.Fatalf("messages=%d", len(msgs))
++	}
++	if msgs[0].(map[string]any)["role"] != "system" {
++		t.Fatalf("system missing: %v", msgs[0])
++	}
++	if msgs[1].(map[string]any)["content"] != "hello" {
++		t.Fatalf("user content=%v", msgs[1])
++	}
++}
++
++func TestBuildChatRequestToolsAndToolResponse(t *testing.T) {
++	body := mustJSON(t, map[string]any{
++		"contents": []any{
++			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "weather?"}}},
++			map[string]any{"role": "model", "parts": []any{map[string]any{
++				"functionCall": map[string]any{"name": "get_weather", "args": map[string]any{"city": "Tokyo"}},
++			}}},
++			map[string]any{"role": "user", "parts": []any{map[string]any{
++				"functionResponse": map[string]any{"name": "get_weather", "response": map[string]any{"temp": 21}},
++			}}},
++		},
++		"tools": []any{map[string]any{"functionDeclarations": []any{map[string]any{
++			"name":        "get_weather",
++			"description": "weather",
++			"parameters": map[string]any{
++				"$schema": "https://json-schema.org/draft/2020-12/schema",
++				"type":    "OBJECT",
++				"properties": map[string]any{
++					"city": map[string]any{"type": "STRING"},
++				},
++				"required": []any{"city"},
++			},
++		}}}},
++		"toolConfig": map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY"}},
++	})
++	out, err := BuildChatRequest(body, "google/gemini-4-argon")
++	if err != nil {
++		t.Fatalf("build: %v", err)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(out, &req); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	tools, _ := req["tools"].([]any)
++	if len(tools) != 1 {
++		t.Fatalf("tools=%v", req["tools"])
++	}
++	fn := tools[0].(map[string]any)["function"].(map[string]any)
++	params := fn["parameters"].(map[string]any)
++	if _, ok := params["$schema"]; ok {
++		t.Fatalf("$schema was not stripped: %v", params)
++	}
++	if req["tool_choice"] != "required" {
++		t.Fatalf("tool_choice=%v", req["tool_choice"])
++	}
++
++	var sawToolMsg bool
++	for _, m := range req["messages"].([]any) {
++		mm := m.(map[string]any)
++		if mm["role"] == "tool" {
++			sawToolMsg = true
++			if mm["content"] != `{"temp":21}` {
++				t.Fatalf("tool content=%v", mm["content"])
++			}
++		}
++	}
++	if !sawToolMsg {
++		t.Fatal("functionResponse was not converted to a tool message")
++	}
++}
++
++func TestBuildChatRequestRejectsCachedContent(t *testing.T) {
++	body := mustJSON(t, map[string]any{"cachedContent": "projects/p/locations/l/cachedContents/1"})
++	if _, err := BuildChatRequest(body, "m"); err != ErrCachedContent {
++		t.Fatalf("err=%v", err)
++	}
++}
++
++func TestChatResponseToGeminiUsageAndToolCalls(t *testing.T) {
++	up := mustJSON(t, map[string]any{
++		"model": "google/gemini-4-argon",
++		"choices": []any{map[string]any{
++			"message": map[string]any{
++				"content": "ok",
++				"tool_calls": []any{map[string]any{
++					"id":       "call_1",
++					"type":     "function",
++					"function": map[string]any{"name": "get_weather", "arguments": `{"city":"Tokyo"}`},
++				}},
++			},
++			"finish_reason": "stop",
++		}},
++		"usage": map[string]any{
++			"prompt_tokens":     float64(12),
++			"completion_tokens": float64(4),
++			"total_tokens":      float64(16),
++			"prompt_tokens_details": map[string]any{
++				"cached_tokens": float64(3),
++			},
++		},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-argon")
++	if err != nil {
++		t.Fatalf("convert: %v", err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	cand := resp["candidates"].([]any)[0].(map[string]any)
++	parts := cand["content"].(map[string]any)["parts"].([]any)
++	if len(parts) != 2 {
++		t.Fatalf("parts=%v", parts)
++	}
++	fc := parts[1].(map[string]any)["functionCall"].(map[string]any)
++	if fc["name"] != "get_weather" {
++		t.Fatalf("functionCall=%v", fc)
++	}
++
++	usage := resp["usageMetadata"].(map[string]any)
++	for _, key := range []string{"promptTokensDetails", "candidatesTokensDetails", "cacheTokensDetails"} {
++		v, ok := usage[key]
++		if !ok {
++			t.Fatalf("usageMetadata.%s missing", key)
++		}
++		if v == nil {
++			t.Fatalf("usageMetadata.%s is null", key)
++		}
++		if _, ok := v.([]any); !ok {
++			t.Fatalf("usageMetadata.%s is not an array: %T", key, v)
++		}
++	}
++	details := usage["cacheTokensDetails"].([]any)
++	if len(details) != 1 || details[0].(map[string]any)["tokenCount"] != float64(3) {
++		t.Fatalf("cacheTokensDetails=%v", details)
++	}
++}
++
++func TestStreamConverter(t *testing.T) {
++	sc := NewStreamConverter()
++	if got := sc.Consume(map[string]any{
++		"choices": []any{map[string]any{"delta": map[string]any{"content": "Hel"}}},
++	}); len(got) != 1 {
++		t.Fatalf("chunks=%v", got)
++	}
++	if got := sc.Consume(map[string]any{
++		"choices": []any{map[string]any{"delta": map[string]any{"content": "lo"}}},
++	}); len(got) != 1 {
++		t.Fatalf("chunks=%v", got)
++	}
++	sc.Consume(map[string]any{
++		"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{
++			map[string]any{"index": float64(0), "function": map[string]any{"name": "get_weather", "arguments": `{"city":`}},
++		}}}},
++	})
++	sc.Consume(map[string]any{
++		"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{
++			map[string]any{"index": float64(0), "function": map[string]any{"arguments": `"Tokyo"}`}},
++		}}, "finish_reason": "tool_calls"}},
++	})
++	sc.Consume(map[string]any{
++		"choices": []any{},
++		"usage":   map[string]any{"prompt_tokens": float64(5), "completion_tokens": float64(2), "total_tokens": float64(7)},
++	})
++	last := sc.Final()
++	cand := last["candidates"].([]any)[0].(map[string]any)
++	if cand["finishReason"] != "STOP" {
++		t.Fatalf("finishReason=%v", cand["finishReason"])
++	}
++	parts := cand["content"].(map[string]any)["parts"].([]any)
++	if len(parts) != 1 {
++		t.Fatalf("parts=%v", parts)
++	}
++	fc := parts[0].(map[string]any)["functionCall"].(map[string]any)
++	args := fc["args"].(map[string]any)
++	if args["city"] != "Tokyo" {
++		t.Fatalf("args=%v", args)
++	}
++	usage := last["usageMetadata"].(map[string]any)
++	if usage["totalTokenCount"] != 7 {
++		t.Fatalf("usage=%v", usage)
++	}
++}
++
++func TestUsageSplitsReasoningTokens(t *testing.T) {
++	u := map[string]any{
++		"prompt_tokens":     float64(44),
++		"completion_tokens": float64(64),
++		"total_tokens":      float64(108),
++		"completion_tokens_details": map[string]any{
++			"reasoning_tokens": float64(61),
++		},
++	}
++	got := UsageFromOpenAI(u)
++	if got["candidatesTokenCount"] != 3 {
++		t.Fatalf("candidatesTokenCount=%v want 3", got["candidatesTokenCount"])
++	}
++	if got["thoughtsTokenCount"] != 61 {
++		t.Fatalf("thoughtsTokenCount=%v want 61", got["thoughtsTokenCount"])
++	}
++	if got["totalTokenCount"] != 108 {
++		t.Fatalf("totalTokenCount=%v want 108", got["totalTokenCount"])
++	}
++}
++
++func TestProviderUsageFallback(t *testing.T) {
++	up := mustJSON(t, map[string]any{
++		"model": "google/gemini-4-argon",
++		"choices": []any{map[string]any{
++			"message": map[string]any{
++				"content": "hi",
++				"provider_metadata": map[string]any{"vertex": map[string]any{
++					"usageMetadata": map[string]any{
++						"promptTokenCount":     float64(33),
++						"candidatesTokenCount": float64(14),
++						"thoughtsTokenCount":   float64(7),
++						"totalTokenCount":      float64(54),
++						"promptTokensDetails":  nil,
++					},
++				}},
++			},
++			"finish_reason": "stop",
++		}},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-argon")
++	if err != nil {
++		t.Fatalf("convert: %v", err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	usage, ok := resp["usageMetadata"].(map[string]any)
++	if !ok {
++		t.Fatalf("usageMetadata missing: %v", resp)
++	}
++	if usage["promptTokensDetails"] == nil || usage["candidatesTokensDetails"] == nil || usage["cacheTokensDetails"] == nil {
++		t.Fatalf("detail arrays must not be nil: %v", usage)
++	}
++	openAI := ProviderUsageFromVertex(usage)
++	if openAI["completion_tokens"] != 21 {
++		t.Fatalf("completion_tokens=%v want 21 (14+7)", openAI["completion_tokens"])
++	}
++}
++
++func TestStreamProviderUsageFallback(t *testing.T) {
++	sc := NewStreamConverter()
++	sc.Consume(map[string]any{
++		"choices": []any{map[string]any{
++			"delta": map[string]any{
++				"provider_metadata": map[string]any{"vertex": map[string]any{
++					"usageMetadata": map[string]any{
++						"promptTokenCount":     float64(10),
++						"candidatesTokenCount": float64(2),
++						"thoughtsTokenCount":   float64(5),
++						"totalTokenCount":      float64(17),
++					},
++				}},
++			},
++		}},
++	})
++	usage := sc.Usage()
++	if usage == nil || usage["completion_tokens"] != 7 {
++		t.Fatalf("usage=%v want completion 7", usage)
++	}
++	last := sc.Final()
++	if last["usageMetadata"] == nil {
++		t.Fatal("Final must carry provider usageMetadata when OpenAI usage is absent")
++	}
++}
++
++func TestBuildChatRequestForwardsThoughtSignature(t *testing.T) {
++	sig := "sig-abc-123"
++	raw := mustJSON(t, map[string]any{
++		"contents": []any{
++			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "weather?"}}},
++			map[string]any{"role": "model", "parts": []any{
++				map[string]any{
++					"functionCall":     map[string]any{"name": "get_weather", "args": map[string]any{"city": "Paris"}},
++					"thoughtSignature": sig,
++				},
++			}},
++			map[string]any{"role": "user", "parts": []any{
++				map[string]any{"functionResponse": map[string]any{"name": "get_weather", "response": map[string]any{"temp": "18C"}}},
++			}},
++		},
++	})
++	out, err := BuildChatRequest(raw, "google/gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(out, &req); err != nil {
++		t.Fatal(err)
++	}
++	msgs, _ := req["messages"].([]any)
++	var found bool
++	for _, m := range msgs {
++		mm, _ := m.(map[string]any)
++		tcs, _ := mm["tool_calls"].([]any)
++		if len(tcs) == 0 {
++			continue
++		}
++		tc, _ := tcs[0].(map[string]any)
++		ec, _ := tc["extra_content"].(map[string]any)
++		g, _ := ec["google"].(map[string]any)
++		if g["thought_signature"] == sig {
++			found = true
++		}
++	}
++	if !found {
++		t.Fatalf("thought_signature not forwarded: %s", out)
++	}
++}
++
++func TestChatResponsePreservesThoughtSignature(t *testing.T) {
++	sig := "sig-xyz-789"
++	up := mustJSON(t, map[string]any{
++		"choices": []any{map[string]any{
++			"message": map[string]any{
++				"role":    "assistant",
++				"content": nil,
++				"tool_calls": []any{map[string]any{
++					"id":   "call_1",
++					"type": "function",
++					"function": map[string]any{
++						"name":      "get_weather",
++						"arguments": `{"city":"Paris"}`,
++					},
++					"extra_content": map[string]any{"google": map[string]any{"thought_signature": sig}},
++				}},
++			},
++			"finish_reason": "stop",
++		}},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	parts := resp["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)
++	part := parts[0].(map[string]any)
++	if part["thoughtSignature"] != sig {
++		t.Fatalf("thoughtSignature=%v want %s", part["thoughtSignature"], sig)
++	}
++	if part["functionCall"] == nil {
++		t.Fatalf("functionCall missing: %v", part)
++	}
++}
++
++func TestStreamFinalCarriesThoughtSignature(t *testing.T) {
++	sig := "sig-stream-42"
++	sc := NewStreamConverter()
++	sc.Consume(map[string]any{
++		"choices": []any{map[string]any{
++			"delta": map[string]any{
++				"tool_calls": []any{map[string]any{
++					"index":         0,
++					"id":            "call_1",
++					"function":      map[string]any{"name": "get_weather", "arguments": `{"city":"`},
++					"extra_content": map[string]any{"google": map[string]any{"thought_signature": sig}},
++				}},
++			},
++			"finish_reason": "tool_calls",
++		}},
++	})
++	sc.Consume(map[string]any{
++		"choices": []any{map[string]any{
++			"delta": map[string]any{
++				"tool_calls": []any{map[string]any{
++					"index":    0,
++					"function": map[string]any{"arguments": `Paris"}`},
++				}},
++			},
++		}},
++	})
++	last := sc.Final()
++	parts := last["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)
++	part := parts[0].(map[string]any)
++	if part["thoughtSignature"] != sig {
++		t.Fatalf("thoughtSignature=%v want %s", part["thoughtSignature"], sig)
++	}
++}
++
++func TestBuildChatRequestSkipsThoughtPartsAndMapsFileData(t *testing.T) {
++	raw := mustJSON(t, map[string]any{
++		"contents": []any{map[string]any{"role": "model", "parts": []any{
++			map[string]any{"text": "internal reasoning", "thought": true},
++			map[string]any{"text": "visible answer"},
++			map[string]any{"fileData": map[string]any{"mimeType": "image/png", "fileUri": "https://example.com/a.png"}},
++		}}},
++	})
++	out, err := BuildChatRequest(raw, "google/gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(out, &req); err != nil {
++		t.Fatal(err)
++	}
++	msgs := req["messages"].([]any)
++	first := msgs[0].(map[string]any)
++	content := first["content"].([]any)
++	if len(content) != 2 {
++		t.Fatalf("content parts=%d want 2 (answer + image): %s", len(content), out)
++	}
++	if content[0].(map[string]any)["text"] != "visible answer" {
++		t.Fatalf("thought text leaked into content: %s", out)
++	}
++	img := content[1].(map[string]any)["image_url"].(map[string]any)["url"]
++	if img != "https://example.com/a.png" {
++		t.Fatalf("fileData not mapped: %v", img)
++	}
++	for _, m := range msgs {
++		mm, _ := m.(map[string]any)
++		if s, _ := mm["content"].(string); strings.Contains(s, "internal reasoning") {
++			t.Fatalf("thought text leaked as string content: %s", out)
++		}
++	}
++}
++
++func TestChatResponseEmitsThoughtPartsAndIds(t *testing.T) {
++	up := mustJSON(t, map[string]any{
++		"choices": []any{map[string]any{
++			"message": map[string]any{
++				"role":              "assistant",
++				"content":           "answer",
++				"reasoning_content": "thinking...",
++				"tool_calls": []any{map[string]any{
++					"id":       "call_42",
++					"type":     "function",
++					"function": map[string]any{"name": "f", "arguments": `{}`},
++				}},
++			},
++			"finish_reason": "stop",
++		}},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	parts := resp["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)
++	if parts[0].(map[string]any)["thought"] != true || parts[0].(map[string]any)["text"] != "thinking..." {
++		t.Fatalf("thought part missing: %v", parts[0])
++	}
++	last := parts[len(parts)-1].(map[string]any)
++	fc := last["functionCall"].(map[string]any)
++	if fc["id"] != "call_42" {
++		t.Fatalf("functionCall id=%v want call_42", fc["id"])
++	}
++}
++
++func TestStreamEmitsThoughtChunk(t *testing.T) {
++	sc := NewStreamConverter()
++	out := sc.Consume(map[string]any{"choices": []any{map[string]any{
++		"delta": map[string]any{"reasoning_content": "pondering"},
++	}}})
++	if len(out) != 1 {
++		t.Fatalf("chunks=%d want 1", len(out))
++	}
++	parts := out[0]["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)
++	part := parts[0].(map[string]any)
++	if part["text"] != "pondering" || part["thought"] != true {
++		t.Fatalf("thought chunk wrong: %v", part)
++	}
++}
++
++func TestTextThoughtSignatureRoundTrip(t *testing.T) {
++	sig := "AY89textsig"
++	// response -> Vertex text part carries thoughtSignature
++	up := mustJSON(t, map[string]any{
++		"choices": []any{map[string]any{
++			"message": map[string]any{
++				"role":    "assistant",
++				"content": "hello",
++				"reasoning_details": []any{map[string]any{
++					"type": "reasoning.encrypted", "data": sig, "format": "google-gemini-v1",
++				}},
++			},
++			"finish_reason": "stop",
++		}},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	part := resp["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)[0].(map[string]any)
++	if part["thoughtSignature"] != sig || part["text"] != "hello" {
++		t.Fatalf("text part signature missing: %v", part)
++	}
++
++	// request -> signature goes back as reasoning_details
++	reqRaw := mustJSON(t, map[string]any{
++		"contents": []any{
++			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}},
++			map[string]any{"role": "model", "parts": []any{map[string]any{"text": "hello", "thoughtSignature": sig}}},
++		},
++	})
++	reqOut, err := BuildChatRequest(reqRaw, "google/gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(reqOut, &req); err != nil {
++		t.Fatal(err)
++	}
++	msgs := req["messages"].([]any)
++	assistant := msgs[len(msgs)-1].(map[string]any)
++	rd := assistant["reasoning_details"].([]any)[0].(map[string]any)
++	if rd["data"] != sig || rd["type"] != "reasoning.encrypted" {
++		t.Fatalf("reasoning_details not forwarded: %v", assistant)
++	}
++}
++
++func TestStreamFinalCarriesTextSignature(t *testing.T) {
++	sig := "AY89streamtext"
++	sc := NewStreamConverter()
++	sc.Consume(map[string]any{"choices": []any{map[string]any{
++		"delta": map[string]any{"content": "hello"},
++	}}})
++	sc.Consume(map[string]any{"choices": []any{map[string]any{
++		"delta": map[string]any{"reasoning_details": []any{map[string]any{
++			"type": "reasoning.encrypted", "data": sig,
++		}}},
++		"finish_reason": "stop",
++	}}})
++	last := sc.Final()
++	parts := last["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)
++	part := parts[0].(map[string]any)
++	if part["thoughtSignature"] != sig {
++		t.Fatalf("stream text signature missing: %v", part)
++	}
++}
++
++func TestChatResponseSignatureWithoutTextUsesThoughtPart(t *testing.T) {
++	sig := "AY89noText"
++	up := mustJSON(t, map[string]any{
++		"choices": []any{map[string]any{
++			"message": map[string]any{
++				"role":    "assistant",
++				"content": "",
++				"reasoning_details": []any{map[string]any{
++					"type": "reasoning.encrypted", "data": sig, "format": "google-gemini-v1",
++				}},
++			},
++			"finish_reason": "stop",
++		}},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	parts := resp["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"].([]any)
++	if len(parts) != 1 {
++		t.Fatalf("parts=%d want 1: %s", len(parts), out)
++	}
++	part := parts[0].(map[string]any)
++	if part["thought"] != true || part["thoughtSignature"] != sig {
++		t.Fatalf("signature-only part wrong: %v", part)
++	}
++	if _, ok := part["text"]; ok {
++		t.Fatalf("empty text part should not be emitted: %v", part)
++	}
++}
++
++func TestBuildChatRequestReplaysThoughtPartSignature(t *testing.T) {
++	sig := "AY89thoughtOnly"
++	raw := mustJSON(t, map[string]any{"contents": []any{
++		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}},
++		map[string]any{"role": "model", "parts": []any{
++			map[string]any{"text": "", "thought": true, "thoughtSignature": sig},
++		}},
++		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "continue"}}},
++	}})
++	out, err := BuildChatRequest(raw, "google/gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(out, &req); err != nil {
++		t.Fatal(err)
++	}
++	var found bool
++	for _, m := range req["messages"].([]any) {
++		mm := m.(map[string]any)
++		if mm["role"] != "assistant" {
++			continue
++		}
++		rd, _ := mm["reasoning_details"].([]any)
++		if len(rd) == 1 && rd[0].(map[string]any)["data"] == sig {
++			found = true
++		}
++	}
++	if !found {
++		t.Fatalf("thought-part signature not replayed: %s", out)
++	}
++}
++
++func TestResponseNormalizesModelVersionAndCarriesID(t *testing.T) {
++	up := mustJSON(t, map[string]any{
++		"id":    "gen_01TEST",
++		"model": "google/gemini-4-carbon",
++		"choices": []any{map[string]any{
++			"message":       map[string]any{"role": "assistant", "content": "hi"},
++			"finish_reason": "stop",
++		}},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	if resp["modelVersion"] != "gemini-4-carbon" {
++		t.Fatalf("modelVersion=%v want gemini-4-carbon", resp["modelVersion"])
++	}
++	if resp["responseId"] != "gen_01TEST" {
++		t.Fatalf("responseId=%v want gen_01TEST", resp["responseId"])
++	}
++}
++
++func TestStreamFinalCarriesModelAndResponseID(t *testing.T) {
++	sc := NewStreamConverter()
++	sc.Consume(map[string]any{
++		"id":    "gen_02TEST",
++		"model": "google/gemini-4-carbon",
++		"choices": []any{map[string]any{
++			"delta": map[string]any{"content": "hi"},
++		}},
++	})
++	last := sc.Final()
++	if last["modelVersion"] != "gemini-4-carbon" {
++		t.Fatalf("modelVersion=%v want gemini-4-carbon", last["modelVersion"])
++	}
++	if last["responseId"] != "gen_02TEST" {
++		t.Fatalf("responseId=%v want gen_02TEST", last["responseId"])
++	}
++}
++
++func TestChatResponseMultipleCandidates(t *testing.T) {
++	up := mustJSON(t, map[string]any{
++		"id":    "gen_multi",
++		"model": "google/gemini-4-carbon",
++		"choices": []any{
++			map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "a"}, "finish_reason": "stop"},
++			map[string]any{"index": 1, "message": map[string]any{"role": "assistant", "content": "b"}, "finish_reason": "length"},
++		},
++		"usage": map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	cands := resp["candidates"].([]any)
++	if len(cands) != 2 {
++		t.Fatalf("candidates=%d want 2", len(cands))
++	}
++	for i, want := range []struct {
++		idx    float64
++		text   string
++		finish string
++	}{{0, "a", "STOP"}, {1, "b", "MAX_TOKENS"}} {
++		c := cands[i].(map[string]any)
++		if c["index"].(float64) != want.idx {
++			t.Fatalf("candidate %d index=%v", i, c["index"])
++		}
++		if c["finishReason"] != want.finish {
++			t.Fatalf("candidate %d finish=%v want %s", i, c["finishReason"], want.finish)
++		}
++		part := c["content"].(map[string]any)["parts"].([]any)[0].(map[string]any)
++		if part["text"] != want.text {
++			t.Fatalf("candidate %d text=%v", i, part["text"])
++		}
++	}
++}
++
++func TestStreamMultipleCandidates(t *testing.T) {
++	sc := NewStreamConverter()
++	chunks := sc.Consume(map[string]any{
++		"id":    "gen_stream_multi",
++		"model": "google/gemini-4-carbon",
++		"choices": []any{
++			map[string]any{"index": 0, "delta": map[string]any{"content": "a"}},
++			map[string]any{"index": 1, "delta": map[string]any{"content": "b"}},
++		},
++	})
++	if len(chunks) != 2 {
++		t.Fatalf("chunks=%d want 2", len(chunks))
++	}
++	for i, want := range []int{0, 1} {
++		cand := chunks[i]["candidates"].([]any)[0].(map[string]any)
++		if cand["index"].(int) != want {
++			t.Fatalf("chunk %d index=%v", i, cand["index"])
++		}
++	}
++	sc.Consume(map[string]any{"choices": []any{
++		map[string]any{"index": 0, "finish_reason": "stop"},
++		map[string]any{"index": 1, "finish_reason": "length"},
++	}})
++	last := sc.Final()
++	cands := last["candidates"].([]any)
++	if len(cands) != 2 {
++		t.Fatalf("final candidates=%d want 2", len(cands))
++	}
++	for i, want := range []struct {
++		idx    int
++		finish string
++	}{{0, "STOP"}, {1, "MAX_TOKENS"}} {
++		c := cands[i].(map[string]any)
++		if c["index"].(int) != want.idx || c["finishReason"] != want.finish {
++			t.Fatalf("candidate %d=%v", i, c)
++		}
++	}
++}
++
++func TestStreamToolCallsPerCandidate(t *testing.T) {
++	sc := NewStreamConverter()
++	sc.Consume(map[string]any{"choices": []any{
++		map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{
++			"index": 0, "id": "call_a", "function": map[string]any{"name": "fa", "arguments": `{"x":1}`},
++		}}}},
++		map[string]any{"index": 1, "delta": map[string]any{"tool_calls": []any{map[string]any{
++			"index": 0, "id": "call_b", "function": map[string]any{"name": "fb", "arguments": `{"y":2}`},
++		}}}},
++	}})
++	cands := sc.Final()["candidates"].([]any)
++	if len(cands) != 2 {
++		t.Fatalf("candidates=%d want 2", len(cands))
++	}
++	for i, want := range []string{"fa", "fb"} {
++		part := cands[i].(map[string]any)["content"].(map[string]any)["parts"].([]any)[0].(map[string]any)
++		if fc := part["functionCall"].(map[string]any); fc["name"] != want {
++			t.Fatalf("candidate %d tool=%v want %s", i, fc["name"], want)
++		}
++	}
++}
++
++func TestUsageOverlaysProviderModalityDetails(t *testing.T) {
++	up := mustJSON(t, map[string]any{
++		"id":    "gen_modal",
++		"model": "google/gemini-4-carbon",
++		"choices": []any{map[string]any{
++			"index": 0,
++			"message": map[string]any{
++				"role":    "assistant",
++				"content": "ok",
++				"provider_metadata": map[string]any{"vertex": map[string]any{"usageMetadata": map[string]any{
++					"promptTokenCount":     1123,
++					"candidatesTokenCount": 32,
++					"totalTokenCount":      1155,
++					"promptTokensDetails": []any{
++						map[string]any{"modality": "TEXT", "tokenCount": 34},
++						map[string]any{"modality": "IMAGE", "tokenCount": 1089},
++					},
++					"candidatesTokensDetails": []any{map[string]any{"modality": "TEXT", "tokenCount": 32}},
++				}}},
++			},
++			"finish_reason": "stop",
++		}},
++		"usage": map[string]any{"prompt_tokens": 1123, "completion_tokens": 32, "total_tokens": 1155},
++	})
++	out, err := ChatResponseToGemini(up, "gemini-4-carbon")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var resp map[string]any
++	if err := json.Unmarshal(out, &resp); err != nil {
++		t.Fatal(err)
++	}
++	um := resp["usageMetadata"].(map[string]any)
++	details := um["promptTokensDetails"].([]any)
++	if len(details) != 2 {
++		t.Fatalf("promptTokensDetails=%v want 2 modalities", details)
++	}
++	if details[1].(map[string]any)["modality"] != "IMAGE" || details[1].(map[string]any)["tokenCount"].(float64) != 1089 {
++		t.Fatalf("image modality not preserved: %v", details[1])
++	}
++	if um["promptTokenCount"].(float64) != 1123 {
++		t.Fatalf("promptTokenCount=%v", um["promptTokenCount"])
++	}
++}
++
++func TestStreamUsageOverlaysProviderModalityDetails(t *testing.T) {
++	sc := NewStreamConverter()
++	sc.Consume(map[string]any{
++		"choices": []any{map[string]any{
++			"index": 0,
++			"delta": map[string]any{
++				"content": "ok",
++				"provider_metadata": map[string]any{"vertex": map[string]any{"usageMetadata": map[string]any{
++					"promptTokensDetails": []any{
++						map[string]any{"modality": "TEXT", "tokenCount": 3},
++						map[string]any{"modality": "IMAGE", "tokenCount": 9},
++					},
++					"candidatesTokensDetails": []any{map[string]any{"modality": "TEXT", "tokenCount": 2}},
++				}}},
++			},
++		}},
++	})
++	sc.Consume(map[string]any{"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14}})
++	last := sc.Final()
++	um := last["usageMetadata"].(map[string]any)
++	details := um["promptTokensDetails"].([]any)
++	if len(details) != 2 || details[1].(map[string]any)["modality"] != "IMAGE" {
++		t.Fatalf("stream modality details not overlaid: %v", details)
++	}
++}
+diff --git a/backend/internal/server/routes/gateway.go b/backend/internal/server/routes/gateway.go
+index 724ae2096..930c82972 100644
+--- a/backend/internal/server/routes/gateway.go
++++ b/backend/internal/server/routes/gateway.go
+@@ -368,6 +368,25 @@ func RegisterGatewayRoutes(
+ 		gemini.DELETE("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsDelete)
+ 	}
+ 
++	// Vertex AI 原生协议门面：上游为 OpenAI 兼容账号（例如 Vercel AI Gateway）。
++	vertex := r.Group("")
++	vertex.Use(bodyLimit)
++	vertex.Use(clientRequestID)
++	vertex.Use(upstreamErrorMessage, opsErrorLogger)
++	vertex.Use(endpointNorm, upstreamErrorRetry)
++	vertex.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
++	vertex.Use(requestModelFields)
++	vertex.Use(groupModelAllowlist)
++	vertex.Use(requireGroupGoogle)
++	{
++		for _, prefix := range []string{"/v1", "/v1beta1"} {
++			vertex.POST(prefix+"/projects/:project/locations/:location/publishers/:publisher/models/*modelAction", h.Gateway.VertexGenerate)
++			vertex.POST(prefix+"/publishers/:publisher/models/*modelAction", h.Gateway.VertexGenerate)
++			vertex.GET(prefix+"/projects/:project/locations/:location/publishers/:publisher/models", h.Gateway.VertexListModels)
++			vertex.GET(prefix+"/publishers/:publisher/models", h.Gateway.VertexListModels)
++		}
++	}
++
+ 	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform
+ 	responsesHandler := func(c *gin.Context) {
+ 		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
+diff --git a/backend/internal/service/billing_service.go b/backend/internal/service/billing_service.go
+index 139ecffdc..aec730909 100644
+--- a/backend/internal/service/billing_service.go
++++ b/backend/internal/service/billing_service.go
+@@ -568,6 +568,16 @@ func (s *BillingService) initFallbackPricing() {
+ 		SupportsCacheBreakdown: false,
+ 	}, 1.8)
+ 
++	// Gemini 4 Neon Fast (Vercel AI Gateway catalog pricing: $5.40 input /
++	// $27 output / $0.27 cached input per MTok). It is Neon's fast tier, so the
++	// catalog lists no extra priority multiplier.
++	s.fallbackPrices["gemini-4-neon-fast"] = &ModelPricing{
++		InputPricePerToken:     5.4e-6,
++		OutputPricePerToken:    27e-6,
++		CacheReadPricePerToken: 0.27e-6,
++		SupportsCacheBreakdown: false,
++	}
++
+ 	// OpenAI GPT-5.4（业务指定价格）
+ 	s.fallbackPrices["gpt-5.4"] = &ModelPricing{
+ 		InputPricePerToken:             2.5e-6,  // $2.5 per MTok
+@@ -1228,6 +1238,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
+ 	if strings.Contains(modelLower, "gemini-4-hydrogen") {
+ 		return s.fallbackPrices["gemini-4-hydrogen"]
+ 	}
++	if strings.Contains(modelLower, "gemini-4-neon-fast") {
++		return s.fallbackPrices["gemini-4-neon-fast"]
++	}
+ 
+ 	// DeepSeek 系列：官方模型 V4 Pro/Flash（含 vision-exp）按各自价卡；
+ 	// 其余 deepseek-*（含已停服的 deepseek-chat / deepseek-reasoner 与未知型号）
+diff --git a/backend/internal/service/billing_service_test.go b/backend/internal/service/billing_service_test.go
+index 504a95b26..b9d6316a4 100644
+--- a/backend/internal/service/billing_service_test.go
++++ b/backend/internal/service/billing_service_test.go
+@@ -510,6 +510,7 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
+ 		{name: "claude opus 4.5 alt separator", model: "claude-opus-4-5-20260101", expectedInput: 5e-6},
+ 		{name: "claude generic model fallback sonnet", model: "claude-foo-bar", expectedInput: 3e-6},
+ 		{name: "gemini explicit fallback", model: "gemini-3-1-pro", expectedInput: 2e-6},
++		{name: "gemini 4 neon fast vercel price", model: "gemini-4-neon-fast", expectedInput: 5.4e-6, expectedOutput: floatPtr(27e-6), expectedCacheRead: floatPtr(0.27e-6)},
+ 		{name: "gemini unknown no fallback", model: "gemini-2.0-pro", expectNilPricing: true},
+ 		{name: "openai gpt5.4", model: "gpt-5.4", expectedInput: 2.5e-6},
+ 		{name: "openai gpt5.4 mini", model: "gpt-5.4-mini", expectedInput: 7.5e-7},
+diff --git a/backend/internal/web/embed_on.go b/backend/internal/web/embed_on.go
+index d401e7fde..488203b74 100644
+--- a/backend/internal/web/embed_on.go
++++ b/backend/internal/web/embed_on.go
+@@ -367,6 +367,7 @@ func shouldBypassEmbeddedFrontend(path string) bool {
+ 		trimmed == "/.well-known/oauth-authorization-server" ||
+ 		strings.HasPrefix(trimmed, "/v1/") ||
+ 		strings.HasPrefix(trimmed, "/v1beta/") ||
++		strings.HasPrefix(trimmed, "/v1beta1/") ||
+ 		strings.HasPrefix(trimmed, "/backend-api/") ||
+ 		strings.HasPrefix(trimmed, "/antigravity/") ||
+ 		strings.HasPrefix(trimmed, "/setup/") ||
+diff --git a/backend/internal/web/embed_test.go b/backend/internal/web/embed_test.go
+index 97b9c948d..2f77e73da 100644
+--- a/backend/internal/web/embed_test.go
++++ b/backend/internal/web/embed_test.go
+@@ -835,6 +835,18 @@ func TestEmbeddedFrontendBypassesBareAPIAliases(t *testing.T) {
+ 	}
+ }
+ 
++func TestEmbeddedFrontendBypassesVertexAPIRoutes(t *testing.T) {
++	for _, path := range []string{
++		"/v1beta1/publishers/google/models/gemini-4-argon:generateContent",
++		"/v1beta1/publishers/google/models/gemini-4-argon:streamGenerateContent",
++		"/v1beta1/projects/p/locations/global/publishers/google/models/gemini-4-argon:generateContent",
++		"/v1/projects/p/locations/global/publishers/google/models/gemini-4-argon:generateContent",
++		"/v1/publishers/google/models/gemini-4-argon:generateContent",
++	} {
++		require.True(t, shouldBypassEmbeddedFrontend(path), "path=%s", path)
++	}
++}
++
+ func TestNewFrontendServer(t *testing.T) {
+ 	t.Run("creates_server_successfully", func(t *testing.T) {
+ 		provider := &mockSettingsProvider{

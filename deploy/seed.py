@@ -23,6 +23,12 @@ def call(method, path, body=None, token=None):
 login = call("POST", "/api/v1/auth/login", {"email": EMAIL, "password": PASSWORD})
 token = login["data"]["access_token"]
 
+# First-run legal acknowledgement required before any admin API call.
+call("POST", "/api/v1/admin/compliance/accept", {
+    "phrase": "I have read, understood, and agree to the Sub2API Deployment and Operation Compliance Commitment",
+    "language": "en",
+}, token=token)
+
 groups = call("GET", "/api/v1/admin/groups?page=1&page_size=100", token=token)["data"]
 items = groups.get("items") or groups.get("list") or []
 group = next((g for g in items if g.get("name") == "duckburg"), None)

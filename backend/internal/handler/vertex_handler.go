@@ -186,6 +186,18 @@ func (h *GatewayHandler) VertexGenerate(c *gin.Context) {
 		return
 	}
 
+	// Vercel AI Gateway 默认会在 Vertex 503 时回退到 Google AI Studio。
+	// AI Studio 的 thoughtSignature 不是 AY89 开头，客户明确不接受。
+	// 对 Vercel 上游强制 only=vertex：Vertex 不可用时直接失败，不降级。
+	if isVercelAIGateway(account) {
+		restricted, restrictErr := restrictVercelToVertex(chatBody)
+		if restrictErr != nil {
+			vertexGoogleError(c, http.StatusInternalServerError, "Failed to apply Vertex-only routing: "+restrictErr.Error(), "INTERNAL")
+			return
+		}
+		chatBody = restricted
+	}
+
 	candidateCount, err := vertexCandidateCount(body)
 	if err != nil {
 		vertexGoogleError(c, http.StatusBadRequest, err.Error(), "INVALID_ARGUMENT")
@@ -285,6 +297,9 @@ func (h *GatewayHandler) forwardVertexRequest(ctx context.Context, c *gin.Contex
 		if err != nil {
 			return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to convert upstream response", reason: "INTERNAL"}
 		}
+		if sigErr := validateVertexThoughtSignatureJSON(out); sigErr != nil {
+			return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: sigErr.Error(), reason: "UPSTREAM_ERROR"}
+		}
 		var up map[string]any
 		_ = json.Unmarshal(raw, &up)
 		result := vertexForwardResult(up, model, upstreamModel, false)
@@ -311,6 +326,10 @@ func (h *GatewayHandler) forwardVertexRequest(ctx context.Context, c *gin.Contex
 					var ev map[string]any
 					if json.Unmarshal([]byte(payload), &ev) == nil {
 						for _, chunk := range converter.Consume(ev) {
+							if sigErr := validateVertexThoughtSignatures(chunk); sigErr != nil {
+								writeVertexSignatureError(c, sigErr)
+								return nil, nil
+							}
 							writeVertexSSE(c, chunk)
 						}
 					}
@@ -321,8 +340,12 @@ func (h *GatewayHandler) forwardVertexRequest(ctx context.Context, c *gin.Contex
 			break
 		}
 	}
-	writeVertexSSE(c, converter.Final())
-	c.Writer.Flush()
+	final := converter.Final()
+	if sigErr := validateVertexThoughtSignatures(final); sigErr != nil {
+		writeVertexSignatureError(c, sigErr)
+		return nil, nil
+	}
+	writeVertexSSE(c, final)
 
 	var up map[string]any
 	if usage := converter.Usage(); usage != nil {
@@ -343,6 +366,88 @@ func vertexUpstreamCredentials(account *service.Account) (string, string, error)
 		return "", "", &vertexUpstreamError{code: http.StatusBadRequest, message: "Account has no api_key configured", reason: "FAILED_PRECONDITION"}
 	}
 	return baseURL, apiKey, nil
+}
+
+// isVercelAIGateway reports whether the account points at the Vercel AI
+// Gateway. Only that upstream understands the providerOptions extension.
+func isVercelAIGateway(account *service.Account) bool {
+	if account == nil {
+		return false
+	}
+	base := strings.ToLower(strings.TrimSpace(account.GetOpenAIBaseURL()))
+	return strings.Contains(base, "ai-gateway.vercel.sh")
+}
+
+// restrictVercelToVertex hard-filters a Vercel AI Gateway request to the
+// Vertex provider. Vercel otherwise falls back to Google AI Studio when
+// Vertex returns 503; AI Studio signatures do not start with AY89 and the
+// customer explicitly rejects them.
+func restrictVercelToVertex(chatBody []byte) ([]byte, error) {
+	var body map[string]any
+	if err := json.Unmarshal(chatBody, &body); err != nil {
+		return nil, err
+	}
+	opts, _ := body["providerOptions"].(map[string]any)
+	if opts == nil {
+		opts = map[string]any{}
+		body["providerOptions"] = opts
+	}
+	gateway, _ := opts["gateway"].(map[string]any)
+	if gateway == nil {
+		gateway = map[string]any{}
+		opts["gateway"] = gateway
+	}
+	gateway["only"] = []any{"vertex"}
+	return json.Marshal(body)
+}
+
+// writeVertexSignatureError terminates a streaming response with a Vertex
+// error event instead of forwarding an AI Studio signature to the client.
+func writeVertexSignatureError(c *gin.Context, err error) {
+	writeVertexSSE(c, map[string]any{"error": map[string]any{
+		"code":    http.StatusBadGateway,
+		"message": err.Error(),
+		"status":  "UPSTREAM_ERROR",
+	}})
+}
+
+// validateVertexThoughtSignatureJSON checks a converted Vertex response.
+func validateVertexThoughtSignatureJSON(out []byte) error {
+	var payload any
+	if err := json.Unmarshal(out, &payload); err != nil {
+		// The conversion already succeeded; don't turn a parse issue into a
+		// response failure.
+		return nil
+	}
+	return validateVertexThoughtSignatures(payload)
+}
+
+// validateVertexThoughtSignatures rejects any non-empty thoughtSignature
+// that does not carry the Vertex prefix. Empty signatures are allowed:
+// Vertex may omit them for responses that did not produce thinking.
+func validateVertexThoughtSignatures(v any) error {
+	switch x := v.(type) {
+	case map[string]any:
+		if sig, ok := x["thoughtSignature"].(string); ok && sig != "" && !strings.HasPrefix(sig, "AY89") {
+			prefix := sig
+			if len(prefix) > 8 {
+				prefix = prefix[:8]
+			}
+			return fmt.Errorf("upstream returned a non-Vertex thoughtSignature (prefix %q)", prefix)
+		}
+		for _, child := range x {
+			if err := validateVertexThoughtSignatures(child); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if err := validateVertexThoughtSignatures(child); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // doVertexUpstream performs one OpenAI-compatible chat/completions call.
@@ -492,6 +597,9 @@ func (h *GatewayHandler) forwardVertexFanoutNonStream(ctx context.Context, c *gi
 	out, err := vertexconv.ChatResponseToGemini(raw, model)
 	if err != nil {
 		return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: "Failed to convert upstream response", reason: "INTERNAL"}
+	}
+	if sigErr := validateVertexThoughtSignatureJSON(out); sigErr != nil {
+		return nil, &vertexUpstreamError{code: http.StatusBadGateway, message: sigErr.Error(), reason: "UPSTREAM_ERROR"}
 	}
 	c.Data(http.StatusOK, "application/json", out)
 	billing := map[string]any{}
